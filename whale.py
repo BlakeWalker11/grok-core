@@ -1173,6 +1173,11 @@ def initialize_transaction_queue():
             conn.execute("ALTER TABLE whale_transaction_queue ADD COLUMN last_attempt_at INTEGER")
         if "transaction_index" not in columns:
             conn.execute("ALTER TABLE whale_transaction_queue ADD COLUMN transaction_index INTEGER")
+        if "wallet_fee_lamports" not in columns:
+            conn.execute("ALTER TABLE whale_transaction_queue ADD COLUMN wallet_fee_lamports INTEGER")
+        if "verified_block_time" not in columns:
+            conn.execute("ALTER TABLE whale_transaction_queue ADD COLUMN verified_block_time INTEGER")
+
 
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_whale_queue_status
@@ -1413,11 +1418,25 @@ def load_pending_transactions(wallet_address, limit=20):
         """, (wallet_address, limit)).fetchall()
 
         return [dict(row) for row in rows]
+def transaction_fee_evidence(transaction, wallet_address):
+    """Record only the wallet's verified network fee, not deposits or rent."""
+    meta = transaction.get("meta") or {}
+    keys = transaction.get("transaction", {}).get("message", {}).get("accountKeys") or []
+    accounts = [k.get("pubkey") if isinstance(k, dict) else k for k in keys]
+    fee, timestamp = meta.get("fee"), transaction.get("blockTime")
+    if (not accounts or wallet_address not in accounts or not accounts[0]
+            or type(fee) is not int or not 0 <= fee <= 2**63-1
+            or type(timestamp) is not int or not 0 < timestamp <= 2**63-1):
+        return None, None
+    return (fee if accounts[0] == wallet_address else 0), timestamp
+
+
 def update_transaction_status(
     wallet_address,
     signature,
     status,
-    error=None
+    error=None,
+    *, wallet_fee=None, verified_block_time=None
 ):
     valid_statuses = {
         "PENDING",
@@ -1440,6 +1459,8 @@ def update_transaction_status(
                 attempts = attempts + 1,
                 last_attempt_at = unixepoch('now'),
                 last_error = ?,
+                wallet_fee_lamports = ?,
+                verified_block_time = ?,
                 processed_at = CASE
                     WHEN ? = 'PENDING' THEN NULL
                     ELSE CURRENT_TIMESTAMP
@@ -1450,6 +1471,8 @@ def update_transaction_status(
         """, (
             status,
             error,
+            wallet_fee,
+            verified_block_time,
             status,
             wallet_address,
             signature
@@ -1541,7 +1564,9 @@ def store_queued_trade(transaction, queue_entry, trade):
         block_time, timezone.utc
     ).isoformat()
 
-    fee = get_wallet_network_fee(transaction, wallet)
+    fee, verified_time = transaction_fee_evidence(transaction, wallet)
+    if fee is None or verified_time is None:
+        return False
 
     initialize_trade_history()
     initialize_transaction_queue()
@@ -1616,10 +1641,12 @@ def store_queued_trade(transaction, queue_entry, trade):
                 attempts = attempts + 1,
                 last_attempt_at = unixepoch('now'),
                 last_error = NULL,
+                wallet_fee_lamports = ?,
+                verified_block_time = ?,
                 processed_at = CURRENT_TIMESTAMP
             WHERE wallet_address = ?
               AND signature = ?
-        """, (wallet, signature))
+        """, (fee, verified_time, wallet, signature))
 
         return True
 def process_queued_transaction(queue_entry):
@@ -1679,10 +1706,12 @@ def process_queued_transaction(queue_entry):
         )
         return "RETRY"
 
+    fee, verified_time = transaction_fee_evidence(transaction, wallet)
     if update_transaction_status(
         wallet,
         signature,
-        status
+        status,
+        wallet_fee=fee, verified_block_time=verified_time
     ):
         return status
 

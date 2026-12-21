@@ -1,7 +1,8 @@
 import sqlite3
 from pathlib import Path
 from contextlib import closing
-from risk import MAX_CANDIDATES
+from risk import MAX_CANDIDATES, GUARD_TTL_SECONDS
+from decision import GUARD_CHECKS
 
 DB_NAME = Path(__file__).with_name("core.sqlite")
 
@@ -47,6 +48,19 @@ def initialize_database():
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_candidate_state ON core_candidates(state,snapshot_id)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS guard_evidence (
+                guard_result_id INTEGER NOT NULL REFERENCES guard_results(id),
+                snapshot_id INTEGER NOT NULL REFERENCES token_snapshots(id),
+                check_name TEXT NOT NULL,
+                outcome TEXT NOT NULL CHECK(outcome IN ('PASS','FAIL','UNKNOWN')),
+                source TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                PRIMARY KEY (guard_result_id,check_name)
+            )
+        """)
+
 
         columns = {
             row[1] for row in conn.execute(
@@ -115,28 +129,36 @@ def is_guard_approved(address, pair_address):
     if not address or not pair_address:
         return False
 
-    with closing(sqlite3.connect(DB_NAME)) as conn, conn:
-        result = conn.execute("""
-            SELECT passed, pair_address,
-                   strftime('%s', 'now') -
-                   strftime('%s', checked_at)
-            FROM guard_results
-            WHERE address = ?
-            ORDER BY id DESC
-            LIMIT 1
-        """, (address,)).fetchone()
-
-    if result is None:
+    # Legacy PASS rows without per-check evidence are never accepted.
+    try:
+        with closing(sqlite3.connect(DB_NAME)) as conn:
+            result = conn.execute("""
+                SELECT id,passed,pair_address,unixepoch('now')-unixepoch(checked_at)
+                FROM guard_results WHERE address=? ORDER BY id DESC LIMIT 1
+            """, (address,)).fetchone()
+            if not result:
+                return False
+            result_id, passed, checked_pair, age = result
+            if passed != 1 or checked_pair != pair_address or age is None or not 0 <= age <= GUARD_TTL_SECONDS:
+                return False
+            rows = conn.execute("""
+                SELECT e.check_name,e.outcome,e.snapshot_id,
+                       unixepoch('now')-e.started_at,t.address,t.pair_address,c.state
+                FROM guard_evidence e
+                JOIN token_snapshots t ON t.id=e.snapshot_id
+                JOIN core_candidates c ON c.snapshot_id=t.id
+                WHERE e.guard_result_id=?
+            """, (result_id,)).fetchall()
+            latest = conn.execute("SELECT MAX(id) FROM token_snapshots WHERE address=?", (address,)).fetchone()[0]
+            return (
+                len(rows)==len(GUARD_CHECKS)
+                and {r[0] for r in rows}==set(GUARD_CHECKS)
+                and all(r[1]=='PASS' and r[2]==latest and r[3] is not None
+                        and 0<=r[3]<=GUARD_TTL_SECONDS and r[4]==address
+                        and r[5]==pair_address and r[6]=='REVIEW' for r in rows)
+            )
+    except sqlite3.Error:
         return False
-
-    passed, checked_pair, age = result
-
-    return (
-        passed == 1
-        and checked_pair == pair_address
-        and age is not None
-        and 0 <= age <= 60
-    )
 
 
 if __name__ == "__main__":

@@ -20,13 +20,29 @@ def _initialize(conn):
         )
     """)
     conn.execute("""
+        CREATE TABLE IF NOT EXISTS boss_channel_status(
+            channel TEXT PRIMARY KEY,state TEXT NOT NULL,checked_at INTEGER NOT NULL
+        )
+    """)
+    conn.execute("""
         INSERT INTO boss_state(id,reason) VALUES(1,'Default veto: live execution unavailable')
         ON CONFLICT(id) DO NOTHING
     """)
+
+def channel_status(channel,state):
+    with closing(sqlite3.connect(DB_NAME,timeout=15)) as conn,conn:
+        _initialize(conn)
+        conn.execute("""
+            INSERT INTO boss_channel_status(channel,state,checked_at) VALUES(?,?,unixepoch('now'))
+            ON CONFLICT(channel) DO UPDATE SET state=excluded.state,checked_at=excluded.checked_at
+        """,(channel,state))
+
 
 def main():
     with closing(sqlite3.connect(DB_NAME)) as conn,conn:
         _initialize(conn)
         conn.row_factory=sqlite3.Row
         row=dict(conn.execute("SELECT veto,reason,updated_at FROM boss_state WHERE id=1").fetchone())
-    return {**row,"live_enabled":False,"telegram":"NOT_CONFIGURED"}
+        channel=conn.execute("SELECT state,unixepoch('now')-checked_at FROM boss_channel_status WHERE channel='telegram'").fetchone()
+    state=channel[0] if channel and 0<=channel[1]<=90 else "NOT_RUNNING"
+    return {**row,"live_enabled":False,"telegram":state}

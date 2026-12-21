@@ -1,7 +1,7 @@
 """Grok Core: read-only research runtime and operator commands."""
 import argparse
 import json
-import time
+import threading
 from contextlib import closing
 import sqlite3
 
@@ -14,6 +14,7 @@ import skeptic
 import sniper
 import banker
 import boss
+import telegram_control
 
 
 def initialize():
@@ -85,6 +86,7 @@ def main(argv=None):
     actions.add_argument("--wallet-report", metavar="PUBLIC_ADDRESS", help="Show partial SOL PnL and coverage")
     parser.add_argument("--discover",action="store_true",help="Opt in to bounded public wallet sampling")
     parser.add_argument("--interval",type=int,default=60)
+    parser.add_argument("--telegram",action="store_true",help="Enable owner-only Telegram monitoring controls")
     args = parser.parse_args(argv)
     if args.interval < 10:
         parser.error("interval must be at least 10 seconds")
@@ -106,13 +108,27 @@ def main(argv=None):
         result = run_cycle(args.discover)
     else:
         print("[CORE] Monitoring only: no orders or wallet signatures")
+        shutdown, restart_requested = threading.Event(), threading.Event()
+        worker = None
         try:
-            while True:
+            if args.telegram:
+                worker=telegram_control.start(shutdown,restart_requested)
+                if worker is None:
+                    print("[BOSS] Telegram requested but credentials not configured")
+            while not restart_requested.is_set():
                 print(json.dumps(run_cycle(args.discover), default=str))
-                time.sleep(args.interval)
+                restart_requested.wait(args.interval)
         except KeyboardInterrupt:
             print("[CORE] Stopped")
-            return
+        finally:
+            shutdown.set()
+            if worker:
+                worker.join(timeout=1)
+                boss.channel_status("telegram","STOPPED")
+        if restart_requested.is_set():
+            print("[CORE] Owner requested restart; monitoring only")
+            raise SystemExit(75)
+        return
     print(json.dumps(result, indent=2,default=str))
 
 

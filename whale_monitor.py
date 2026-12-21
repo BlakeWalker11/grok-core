@@ -34,6 +34,9 @@ def initialize():
                 gap_detected INTEGER NOT NULL DEFAULT 0 CHECK(gap_detected IN (0,1))
             )
         """)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(whale_watchlist)")}
+        if "last_head_sync_at" not in columns:
+            conn.execute("ALTER TABLE whale_watchlist ADD COLUMN last_head_sync_at INTEGER")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS whale_observations (
                 token_address TEXT PRIMARY KEY,
@@ -155,7 +158,8 @@ def sync_recent(address, max_pages=2, page_size=20):
                 """, (address,item["signature"],item["slot"],item.get("blockTime"),item.get("transactionIndex"))).rowcount
             if done:
                 conn.execute("""
-                    UPDATE whale_watchlist SET head=?,sync_head=NULL,sync_before=NULL
+                    UPDATE whale_watchlist SET head=?,sync_head=NULL,sync_before=NULL,
+                        last_head_sync_at=unixepoch('now')
                     WHERE address=?
                 """, (target or head,address))
             elif gap:
@@ -268,30 +272,89 @@ def run_cycle(max_wallets=2, page_size=20, transaction_limit=10, discover=False)
             with closing(connect()) as conn, conn:
                 conn.execute("UPDATE whale_watchlist SET last_checked=unixepoch('now'),last_error=? WHERE address=?", (error,address))
     return {"sampled":sampled, "wallets":reports, "observations":refresh_observations(),
-            "qualified_whales":0, "qualification":"not implemented; incomplete wallet PnL cannot qualify"}
+            "qualified_whales":0, "qualification":"coverage checks implemented; all-venue PnL and rug provenance unavailable"}
 
 
 def wallet_report(address):
+    """Explain why wallet evidence is incomplete instead of promoting partial PnL."""
     initialize()
     with closing(connect()) as conn:
         counts = dict(conn.execute("""
             SELECT status,COUNT(*) FROM whale_transaction_queue WHERE wallet_address=? GROUP BY status
         """, (address,)).fetchall())
+        scan = conn.execute("SELECT * FROM whale_scan_state WHERE wallet_address=?", (address,)).fetchone()
+        watch = conn.execute("SELECT * FROM whale_watchlist WHERE address=?", (address,)).fetchone()
         ambiguous = conn.execute("""
             SELECT COUNT(*) FROM (
                 SELECT q.slot,t.token_address
                 FROM whale_trades t LEFT JOIN whale_transaction_queue q
-                ON t.wallet_address=q.wallet_address AND t.signature=q.signature
+                ON t.wallet_address=q.wallet_address AND q.signature=t.signature
                 WHERE t.wallet_address=? GROUP BY q.slot,t.token_address
                 HAVING COUNT(*)>1 AND (q.slot IS NULL OR COUNT(q.transaction_index)<COUNT(*)
                     OR COUNT(DISTINCT q.transaction_index)<COUNT(*))
             )
         """, (address,)).fetchone()[0]
-    # A SOL-only partial estimate is not complete lifetime or dollar PnL.
-    result = whale.calculate_wallet_pnl_30d(address) if not ambiguous else None
-    return {"wallet":address,"queue":counts,"ambiguous_same_slot_groups":ambiguous,
+        orphaned = conn.execute("""
+            SELECT COUNT(*) FROM whale_trades t LEFT JOIN whale_transaction_queue q
+                ON t.wallet_address=q.wallet_address AND t.signature=q.signature
+            WHERE t.wallet_address=? AND (q.status IS NULL OR q.status!='SAVED')
+        """,(address,)).fetchone()[0]
+        inconsistent = conn.execute("""
+            SELECT COUNT(*) FROM whale_transaction_queue q
+            WHERE q.wallet_address=? AND q.status='SAVED' AND
+                (SELECT COUNT(*) FROM whale_trades t
+                 WHERE t.wallet_address=q.wallet_address AND t.signature=q.signature)!=1
+        """,(address,)).fetchone()[0]
+        fee_gaps = conn.execute("""
+            SELECT COUNT(*) FROM whale_transaction_queue WHERE wallet_address=?
+              AND status IN ('SAVED','FAILED','NO_TRADE')
+              AND (wallet_fee_lamports IS NULL OR verified_block_time IS NULL)
+        """,(address,)).fetchone()[0]
+        # Separate non-swap fees from fees already included in FIFO cost basis.
+        nontrade_fees = conn.execute("""
+            SELECT COALESCE(SUM(wallet_fee_lamports),0) FROM whale_transaction_queue
+            WHERE wallet_address=? AND status IN ('FAILED','NO_TRADE')
+              AND verified_block_time BETWEEN unixepoch('now','-30 days') AND unixepoch('now')
+        """,(address,)).fetchone()[0]
+        last_sync_age = None
+        if watch and watch["last_head_sync_at"] is not None:
+            last_sync_age = conn.execute("SELECT unixepoch('now')-?",(watch["last_head_sync_at"],)).fetchone()[0]
+    blockers=[]
+    if not watch or not watch["enabled"]: blockers.append("Wallet is not actively monitored")
+    if not scan or not scan["history_exhausted"]: blockers.append("Historical pagination not exhausted")
+    if not watch or watch["gap_detected"] or watch["sync_before"] is not None:
+        blockers.append("Recent history gap or unfinished synchronization")
+    if last_sync_age is None or not 0<=last_sync_age<=300:
+        blockers.append("Recent head not synchronized within reporting window")
+    if not counts: blockers.append("No transaction evidence")
+    for status in ("PENDING","MISSING","UNSUPPORTED"):
+        if counts.get(status): blockers.append(f"{counts[status]} {status} transactions")
+    if ambiguous: blockers.append("Ambiguous same-slot trade order")
+    if orphaned or inconsistent: blockers.append("Trade/queue reconciliation failed")
+    if fee_gaps: blockers.append("Missing verified transaction fees or timestamps")
+    result=None
+    if not ambiguous and not orphaned and not inconsistent:
+        try:
+            result=whale.calculate_wallet_pnl_30d(address)
+        except (KeyError,TypeError,ValueError,ArithmeticError):
+            blockers.append("Invalid trade data prevents FIFO reconciliation")
+    if result is None or result["blocked_tokens"] or result["skipped_trades"]:
+        blockers.append("FIFO cost basis not fully reconciled")
+    elif not result["completed_sales"]:
+        blockers.append("No completed supported sales in reporting window")
+    # Even a fully reconciled direct PumpSwap sample is not wallet-wide PnL.
+    # Account-address history omits some token-account activity; other venues,
+    # quote valuation, external funding links and a ranking universe are absent.
+    blockers.extend(["Wallet-wide token-account and other-venue history not certified",
+                     "Historical quote valuation and wallet-wide 30-day PnL not certified",
+                     "Independent rug-link and ranking evidence unavailable"])
+    return {"wallet":address,"queue":counts,
+            "ambiguous_same_slot_groups":ambiguous,
+            "orphaned_trades":orphaned,"inconsistent_saved_rows":inconsistent,
+            "fee_evidence_gaps":fee_gaps,"known_nontrade_network_fees_30d_lamports":nontrade_fees,
+            "last_head_sync_age_seconds":last_sync_age,
             "partial_sol_pnl":result,"history_complete":False,"qualified":False,
-            "note":"Unsupported transactions, missing cost basis, non-SOL trades and other fees may make PnL incomplete."}
+            "qualification_blockers":blockers}
 
 
 def status():

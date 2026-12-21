@@ -1,10 +1,12 @@
 import sqlite3
+import math
 import time
 import os
 from pathlib import Path
 from contextlib import closing
 from decision import GUARD_CHECKS, evaluate_guard
 from stages import STAGES
+from risk import GUARD_TTL_SECONDS
 
 DB_NAME = Path(__file__).with_name("core.sqlite")
 
@@ -282,7 +284,36 @@ def check_pool(pool_address, dex_id, token_address):
         return ["Pool verification failed"]
 
 
+
+def build_evidence(authorities, holders, pool, created, liquidity, now):
+    """Record each configured gate separately. Diagnostics are not proof."""
+    checks = dict.fromkeys(GUARD_CHECKS)
+    evidence = {k: ("unavailable", "No validated provider for this check") for k in checks}
+    def record(key, value, source, detail):
+        checks[key] = value
+        evidence[key] = (source, detail)
+    for key, message in (("mint_revoked", "Mint authority active"), ("freeze_revoked", "Freeze authority active")):
+        value = True if not authorities else False if message in authorities else None
+        record(key,value,"Solana mint account",message if value is False else
+               "Authority revoked" if value is True else "Mint authority could not be verified")
+    # Largest token accounts are a lower bound on beneficial-owner concentration.
+    # A low account concentration is not enough to prove low wallet concentration.
+    record("top10_lt_25pct",False if "High top 10 concentration" in holders else None,
+           "Solana largest token accounts",
+           "Top-ten token accounts reach 25%" if "High top 10 concentration" in holders
+           else "Beneficial-owner aggregation not available")
+    record("lp_locked_30d",None,"PumpSwap account / LP diagnostics",
+           "LP burn is not a dated lock certificate" if not pool else "Pool diagnostics failed")
+    if not pool and type(created) is int and 0<created<=now*1000:
+        record("pool_gt_90s",(now*1000-created)>90000,"DexScreener pair creation timestamp","Snapshot-based pool age")
+    if not pool and type(liquidity) in (int,float) and math.isfinite(liquidity) and liquidity>=0:
+        record("stage_liquidity",liquidity>=float(STAGES[1].minimum_liquidity),
+               "DexScreener USD liquidity","Stage 1 snapshot threshold")
+    return checks,evidence
+
 def main():
+    import database
+    database.initialize_database()
     print("[GUARD] Running security checks...")
 
     with closing(sqlite3.connect(DB_NAME)) as conn, conn:
@@ -302,37 +333,25 @@ def main():
         print("-" * 45)
         print("Token:", symbol)
 
+        started_at = int(time.time())
         authorities = check_authorities(address)
         holders = check_holders(address)
         pool = check_pool(pool_address, dex_id, address)
 
-        # The earlier owner/program/LP-supply checks are useful diagnostics,
-        # but they cannot prove the 30-day lock or the remaining blueprint checks.
-        checks = {key: None for key in GUARD_CHECKS}
-        if not authorities:
-            checks["mint_revoked"] = checks["freeze_revoked"] = True
-        else:
-            if "Mint authority active" in authorities:
-                checks["mint_revoked"] = False
-            if "Freeze authority active" in authorities:
-                checks["freeze_revoked"] = False
-        if "Ownership verification failed" not in holders:
-            checks["top10_lt_25pct"] = "High top 10 concentration" not in holders
-        if type(created) is int and 0 < created <= time.time()*1000:
-            checks["pool_gt_90s"] = (time.time()*1000-created)>90000
-        # Stage 1 research baseline. Later stages must use an authorized stage.
-        if type(liquidity) in (int,float):
-            checks["stage_liquidity"] = liquidity >= float(STAGES[1].minimum_liquidity)
+        checks,evidence = build_evidence(authorities,holders,pool,created,liquidity,time.time())
         verdict = evaluate_guard(checks)
         risks = authorities + holders + pool
+        if not 0 <= time.time()-started_at <= GUARD_TTL_SECONDS:
+            risks.append("Verification window expired")
         risks.extend("Failed: "+key for key in verdict["failed"])
         risks.extend("Unknown: "+key for key in verdict["unknown"])
 
         with closing(sqlite3.connect(DB_NAME)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
             current = conn.execute("SELECT state FROM core_candidates WHERE snapshot_id=?", (snapshot_id,)).fetchone()
             if not current or current[0] != "NEW":
                 continue
-            conn.execute("""
+            result = conn.execute("""
                 INSERT INTO guard_results (
                     address, symbol, pair_address,
                     passed, risks
@@ -344,6 +363,12 @@ def main():
                 int(verdict["passed"] and not risks),
                 ", ".join(risks)
                         ))
+            conn.executemany("""
+                INSERT INTO guard_evidence(guard_result_id,snapshot_id,check_name,outcome,source,detail,started_at)
+                VALUES (?,?,?,?,?,?,?)
+            """, [(result.lastrowid,snapshot_id,key,
+                    "PASS" if checks[key] is True else "FAIL" if checks[key] is False else "UNKNOWN",
+                    *evidence[key],started_at) for key in GUARD_CHECKS])
             conn.execute("""
                 UPDATE core_candidates SET state=?,reason=?,updated_at=CURRENT_TIMESTAMP WHERE snapshot_id=?
             """,("KILLED" if risks else "REVIEW",", ".join(risks) if risks else "Guard evidence passed",snapshot_id))

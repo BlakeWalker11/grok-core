@@ -1,0 +1,25 @@
+[Unit]
+Description=Grok Core read-only Solana monitoring
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=grokcore
+Group=grokcore
+WorkingDirectory=/opt/grok-core
+EnvironmentFile=/etc/grok-core.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/grok-core/.venv/bin/python /opt/grok-core/main.py --telegram
+Restart=always
+RestartSec=10
+TimeoutStopSec=35
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/grok-core
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
