@@ -16,6 +16,22 @@ if not API_KEY:
 
 RPC_URL = f"https://mainnet.helius-rpc.com/?api-key={API_KEY}"
 
+def rpc_request(payload):
+    for attempt in range(5):
+        response = requests.post(
+            RPC_URL, json=payload, timeout=15
+        )
+
+        if response.status_code == 429:
+            wait = 2 ** attempt
+            print(f"[GUARD] Rate limited. Waiting {wait}s")
+            time.sleep(wait)
+            continue
+
+        response.raise_for_status()
+        return response
+
+    raise RuntimeError("RPC retry limit exceeded")
 def check_authorities(address):
     payload = {
         "jsonrpc": "2.0",
@@ -28,9 +44,7 @@ def check_authorities(address):
     }
 
     try:
-        response = requests.post(
-            RPC_URL, json=payload, timeout=15
-        )
+        response = rpc_request(payload)
         response.raise_for_status()
         result = response.json()
 
@@ -57,17 +71,12 @@ def check_authorities(address):
 def check_holders(address):
     try:
         def rpc(method):
-            response = requests.post(
-                RPC_URL,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": method,
-                    "params": [address]
-                },
-                timeout=15
-            )
-            response.raise_for_status()
+            response = rpc_request({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": [address]
+            })
             return response.json()["result"]["value"]
 
         supply = int(rpc("getTokenSupply")["amount"])
