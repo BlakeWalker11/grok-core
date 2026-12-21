@@ -17,9 +17,19 @@ def rpc_request(payload):
         "getSlot", "getAccountInfo", "getMultipleAccounts", "getBalance",
         "getTokenSupply", "getTokenLargestAccounts", "getTokenAccountsByOwner",
         "getSignaturesForAddress", "getTransaction", "getBlock", "getBlockTime",
+        "getProgramAccounts",
     }
     if not isinstance(payload, dict) or payload.get("method") not in allowed_read_methods:
         raise ValueError("Only approved read-only RPC methods are supported")
+    large_scan=payload["method"]=="getProgramAccounts"
+    if large_scan:
+        from holder_evidence import request_for_mint, MAX_RESPONSE_BYTES
+        try:
+            mint=payload["params"][1]["filters"][1]["memcmp"]["bytes"]
+            if payload != request_for_mint(mint):
+                raise ValueError()
+        except (KeyError, IndexError, TypeError, ValueError):
+            raise ValueError("Only the bounded classic SPL mint scan is supported") from None
     # Load credentials only when contacting mainnet; imports and offline tests need none.
     import requests
     from dotenv import load_dotenv
@@ -29,11 +39,23 @@ def rpc_request(payload):
     if not api_key:
         raise RuntimeError("Missing Helius API key")
     rpc_url = f"https://mainnet.helius-rpc.com/?api-key={api_key}"
-    for attempt in range(5):
+    for attempt in range(1 if large_scan else 5):
         try:
-            response = requests.post(
-                rpc_url, json=payload, timeout=15
-            )
+            if large_scan:
+                import json
+                with requests.post(rpc_url,json=payload,timeout=(5,15),stream=True) as response:
+                    response.raise_for_status()
+                    chunks=bytearray()
+                    start=time.monotonic()
+                    for chunk in response.iter_content(chunk_size=65536):
+                        if len(chunks)+len(chunk)>MAX_RESPONSE_BYTES or time.monotonic()-start>25:
+                            raise RuntimeError("Owner scan response exceeded bound")
+                        chunks.extend(chunk)
+                    class ScanResponse:
+                        def json(self):
+                            return json.loads(chunks)
+                    return ScanResponse()
+            response = requests.post(rpc_url, json=payload, timeout=15)
 
             if response.status_code in (429, 500, 502, 503, 504):
                 print("[GUARD] Temporary RPC error:", response.status_code)
@@ -45,7 +67,7 @@ def rpc_request(payload):
                 requests.exceptions.ConnectionError) as error:
             print("[GUARD] RPC error:", type(error).__name__)
 
-        if attempt < 4:
+        if not large_scan and attempt < 4:
             wait = 2 ** attempt
             print(f"[GUARD] Retrying in {wait} seconds...")
             time.sleep(wait)
@@ -287,7 +309,7 @@ def check_pool(pool_address, dex_id, token_address):
 
 
 
-def build_evidence(authorities, holders, pool, created, liquidity, now):
+def build_evidence(authorities, holders, pool, created, liquidity, now, owner_evidence=None, chain_created=None):
     """Record each configured gate separately. Diagnostics are not proof."""
     checks = dict.fromkeys(GUARD_CHECKS)
     evidence = {k: ("unavailable", "No validated provider for this check") for k in checks}
@@ -304,16 +326,33 @@ def build_evidence(authorities, holders, pool, created, liquidity, now):
            "Solana largest token accounts",
            "Top-ten token accounts reach 25%" if "High top 10 concentration" in holders
            else "Beneficial-owner aggregation not available")
+    if owner_evidence is not None and checks["top10_lt_25pct"] is not False:
+        outcome, detail=owner_evidence
+        record("top10_lt_25pct",outcome,"Finalized SPL owner aggregation",detail)
     record("lp_locked_30d",None,"PumpSwap account / LP diagnostics",
            "LP burn is not a dated lock certificate" if not pool else "Pool diagnostics failed")
     if not pool and type(created) is int and 0<created<=now*1000:
         record("pool_gt_90s",(now*1000-created)>90000,"DexScreener pair creation timestamp","Snapshot-based pool age")
+    if not pool and type(chain_created) is int and 0<chain_created<=now:
+        record("pool_gt_90s",now-chain_created>90,"On-chain sampled pool creation","Verified creation instruction matches pool and mint")
     if not pool and type(liquidity) in (int,float) and math.isfinite(liquidity) and liquidity>=0:
         record("stage_liquidity",liquidity>=float(STAGES[1].minimum_liquidity),
                "DexScreener USD liquidity","Stage 1 snapshot threshold")
     return checks,evidence
 
-def main():
+def creation_time(pool_address,address):
+    try:
+        with closing(sqlite3.connect(DB_NAME)) as conn:
+            row=conn.execute("""
+                SELECT block_time FROM pool_creation_observations
+                WHERE pool=? AND (base_mint=? OR quote_mint=?)
+            """,(pool_address,address,address)).fetchone()
+        return row[0] if row else None
+    except sqlite3.Error:
+        return None
+
+
+def main(owner_scan=False):
     import database
     database.initialize_database()
     print("[GUARD] Running security checks...")
@@ -331,6 +370,7 @@ def main():
             ORDER BY t.id DESC LIMIT 120
         """).fetchall()
 
+    scan_available=owner_scan
     for address, symbol, pool_address, dex_id, created, liquidity, snapshot_id in tokens:
         print("-" * 45)
         print("Token:", symbol)
@@ -340,7 +380,13 @@ def main():
         holders = check_holders(address)
         pool = check_pool(pool_address, dex_id, address)
 
-        checks,evidence = build_evidence(authorities,holders,pool,created,liquidity,time.time())
+        owner_evidence=None
+        if scan_available and not authorities and not holders and not pool:
+            from holder_evidence import scan
+            scan_available=False
+            owner_evidence=scan(address,rpc_request)
+        checks,evidence = build_evidence(authorities,holders,pool,created,liquidity,time.time(),
+                                         owner_evidence,creation_time(pool_address,address))
         verdict = evaluate_guard(checks)
         risks = authorities + holders + pool
         if not 0 <= time.time()-started_at <= GUARD_TTL_SECONDS:

@@ -39,12 +39,12 @@ def record_stage(stage, success, error=None):
         """,(stage,int(success),error))
 
 
-def run_cycle(discover=False,sample_pools=False,observe_market=False,pulse_x=False):
+def run_cycle(discover=False,sample_pools=False,observe_market=False,pulse_x=False,owner_scan=False):
     results = {}
     if observe_market:
         market_context.observe()
     for name, handler in (
-        ("SCOUT", lambda: scout.main(sample_pools=sample_pools)), ("GUARD", guard.main),
+        ("SCOUT", lambda: scout.main(sample_pools=sample_pools)), ("GUARD", lambda: guard.main(owner_scan=owner_scan)),
         ("WHALE", lambda: whale_monitor.run_cycle(discover=discover)),
         ("PULSE",lambda: pulse.main(enable_x=pulse_x)),("SKEPTIC",skeptic.main),
         ("SNIPER",sniper.main),("BANKER",banker.main),("BOSS",boss.main),
@@ -82,6 +82,7 @@ def main(argv=None):
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--once", action="store_true", help="Run one cycle and exit")
     actions.add_argument("--kill",action="store_true",help="Persist local execution veto")
+    actions.add_argument("--readiness", action="store_true", help="Read-only monitoring readiness and live blockers")
     actions.add_argument("--status", action="store_true", help="Show database status without RPC")
     actions.add_argument("--watch", metavar="PUBLIC_ADDRESS", help="Add an unverified watchlist wallet")
     actions.add_argument("--unwatch", metavar="PUBLIC_ADDRESS", help="Disable a watched wallet")
@@ -92,11 +93,16 @@ def main(argv=None):
     parser.add_argument("--interval",type=int,default=60)
     parser.add_argument("--telegram",action="store_true",help="Enable owner-only Telegram monitoring controls")
     parser.add_argument("--sample-pools",action="store_true",help="Sample recent PumpSwap creation transactions (bounded extra RPC)")
+    parser.add_argument("--owner-scan",action="store_true",help="Opt in to one bounded classic SPL account scan per cycle")
     parser.add_argument("--market",action="store_true",help="Record a read-only SOL/USDC market observation")
     parser.add_argument("--pulse-x",action="store_true",help="Opt in to X API sampling; API quota or fees may apply")
     args = parser.parse_args(argv)
     if args.interval < 10:
         parser.error("interval must be at least 10 seconds")
+    if args.readiness:
+        import readiness
+        print(json.dumps(readiness.snapshot(),indent=2))
+        return
     initialize()
     if args.kill:
         boss.set_veto(True,"Operator kill")
@@ -114,7 +120,7 @@ def main(argv=None):
     elif args.candidate_report:
         result = database.candidate_report(args.candidate_report)
     elif args.once:
-        result = run_cycle(args.discover,args.sample_pools,args.market,args.pulse_x)
+        result = run_cycle(args.discover,args.sample_pools,args.market,args.pulse_x,args.owner_scan)
     else:
         print("[CORE] Monitoring only: no orders or wallet signatures")
         shutdown, restart_requested = threading.Event(), threading.Event()
@@ -125,7 +131,7 @@ def main(argv=None):
                 if worker is None:
                     print("[BOSS] Telegram requested but credentials not configured")
             while not restart_requested.is_set():
-                print(json.dumps(run_cycle(args.discover,args.sample_pools,args.market,args.pulse_x), default=str))
+                print(json.dumps(run_cycle(args.discover,args.sample_pools,args.market,args.pulse_x,args.owner_scan), default=str))
                 restart_requested.wait(args.interval)
         except KeyboardInterrupt:
             print("[CORE] Stopped")

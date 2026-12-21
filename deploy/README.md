@@ -3,6 +3,15 @@
 This configuration is intended for a small Ubuntu server and keeps the service
 in monitoring mode. It does not perform swaps or require wallet keys.
 
+For a new Ubuntu server with Python 3.12+, `python3-venv` and systemd
+already installed, run `sudo bash deploy/install-monitor.sh` from the reviewed
+branch checkout. It copies only source files, creates the dedicated account,
+installs Python dependencies, runs the offline tests, installs the service
+unit and creates an empty protected environment file if necessary. It
+deliberately does not start the service or configure credentials. The script
+has not been run on a real Ubuntu server; it refuses an existing installation.
+Then complete steps 3 and 4 below. The manual route is:
+
 1. Create a dedicated unprivileged service account `grokcore`. Install Python
    3.12+ and a virtual environment under `/opt/grok-core/.venv`. Check out the
    reviewed monitoring branch to `/opt/grok-core`; install requirements and
@@ -45,3 +54,20 @@ failure can cause duplicate delivery. The summary is not a trading ledger.
 This deployment file and Telegram mocks have not been exercised on an actual
 server or real Telegram bot; check logs and test owner/non-owner access before
 relying on the controls. Real fill/loss alerts, actual vault transfers and live execution remain absent.
+
+## Private status dashboard
+
+From the server with the monitoring service installed, run (as the restricted
+service account):
+
+```sh
+sudo -u grokcore env GROK_CORE_DB=/var/lib/grok-core/core.sqlite /opt/grok-core/.venv/bin/python /opt/grok-core/dashboard.py
+```
+
+Use an authenticated SSH tunnel to forward local port 8765 to
+127.0.0.1:8765 on the server, then open http://127.0.0.1:8765/ locally.
+Never expose the dashboard directly on a public interface. Credentials in
+the service environment are not loaded by this standalone command, so its
+configuration indicators can be absent even when systemd is configured.
+The service's Telegram heartbeat and database counts still describe the
+service's recorded state.
