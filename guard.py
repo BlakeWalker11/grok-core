@@ -18,20 +18,30 @@ RPC_URL = f"https://mainnet.helius-rpc.com/?api-key={API_KEY}"
 
 def rpc_request(payload):
     for attempt in range(5):
-        response = requests.post(
-            RPC_URL, json=payload, timeout=15
-        )
+        try:
+            response = requests.post(
+                RPC_URL, json=payload, timeout=15
+            )
 
-        if response.status_code == 429:
+            if response.status_code in (429, 500, 502, 503, 504):
+                print("[GUARD] Temporary RPC error:", response.status_code)
+            else:
+                response.raise_for_status()
+                return response
+
+        except (requests.exceptions.Timeout,
+                requests.exceptions.ConnectionError) as error:
+            print("[GUARD] RPC error:", type(error).__name__)
+
+        if attempt < 4:
             wait = 2 ** attempt
-            print(f"[GUARD] Rate limited. Waiting {wait}s")
+            print(f"[GUARD] Retrying in {wait} seconds...")
             time.sleep(wait)
-            continue
-
-        response.raise_for_status()
-        return response
 
     raise RuntimeError("RPC retry limit exceeded")
+
+
+
 def check_authorities(address):
     payload = {
         "jsonrpc": "2.0",
