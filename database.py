@@ -81,5 +81,33 @@ def save_token(pair):
         ))
 
 
+def is_guard_approved(address, pair_address):
+    if not address or not pair_address:
+        return False
+
+    with sqlite3.connect(DB_NAME) as conn:
+        result = conn.execute("""
+            SELECT passed, pair_address,
+                   strftime('%s', 'now') -
+                   strftime('%s', checked_at)
+            FROM guard_results
+            WHERE address = ?
+            ORDER BY id DESC
+            LIMIT 1
+        """, (address,)).fetchone()
+
+    if result is None:
+        return False
+
+    passed, checked_pair, age = result
+
+    return (
+        passed == 1
+        and checked_pair == pair_address
+        and age is not None
+        and 0 <= age <= 60
+    )
+
+
 if __name__ == "__main__":
     initialize_database()
