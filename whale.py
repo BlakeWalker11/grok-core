@@ -190,7 +190,9 @@ def detect_pumpswap_candidates(transaction, wallet_address):
     import base58
     import hashlib
 
-    if not has_pumpswap_buy(transaction):
+    meta = transaction.get("meta") or {}
+
+    if meta.get("err") is not None:
         return []
 
     candidates = set(
@@ -198,7 +200,6 @@ def detect_pumpswap_candidates(transaction, wallet_address):
     )
 
     message = transaction.get("transaction", {}).get("message", {})
-    meta = transaction.get("meta") or {}
     instructions = list(message.get("instructions", []))
 
     for group in meta.get("innerInstructions") or []:
@@ -208,6 +209,8 @@ def detect_pumpswap_candidates(transaction, wallet_address):
         hashlib.sha256(b"global:buy").digest()[:8],
         hashlib.sha256(b"global:buy_exact_quote_in").digest()[:8],
     }
+
+    sell_id = hashlib.sha256(b"global:sell").digest()[:8]
 
     verified = set()
 
@@ -220,22 +223,27 @@ def detect_pumpswap_candidates(transaction, wallet_address):
         if len(accounts) < 5:
             continue
 
+        if accounts[1] != wallet_address:
+            continue
+
         try:
             data = base58.b58decode(instruction.get("data", ""))
         except (ValueError, TypeError):
             continue
 
-        if data[:8] not in buy_ids:
-            continue
+        discriminator = data[:8]
+        base_mint = accounts[3]
+        quote_mint = accounts[4]
 
-        if accounts[1] != wallet_address:
-            continue
+        if discriminator in buy_ids:
+            if quote_mint in QUOTE_TOKENS:
+                if base_mint in candidates:
+                    verified.add(base_mint)
 
-        if accounts[4] not in QUOTE_TOKENS:
-            continue
-
-        if accounts[3] in candidates:
-            verified.add(accounts[3])
+        elif discriminator == sell_id:
+            if base_mint in QUOTE_TOKENS:
+                if quote_mint in candidates:
+                    verified.add(quote_mint)
 
     return sorted(verified)
 def save_whale_buy(wallet_address, token_address, signature, bought_at):
@@ -279,6 +287,531 @@ def process_whale_transaction(transaction, wallet_address, signature):
             saved += 1
 
     return saved
+def initialize_trade_history():
+    with closing(sqlite3.connect(DB_NAME)) as conn, conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS whale_trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                wallet_address TEXT NOT NULL,
+                token_address TEXT NOT NULL,
+                signature TEXT NOT NULL,
+                side TEXT NOT NULL CHECK(side IN ('BUY', 'SELL')),
+                token_amount_raw TEXT NOT NULL,
+                token_decimals INTEGER NOT NULL,
+                quote_mint TEXT NOT NULL,
+                quote_amount_raw TEXT NOT NULL,
+                quote_decimals INTEGER NOT NULL,
+                fee_lamports INTEGER NOT NULL DEFAULT 0,
+                traded_at TEXT NOT NULL,
+                UNIQUE(wallet_address, token_address, signature, side)
+            )
+        """)
+def get_detailed_token_changes(transaction, wallet_address):
+    meta = transaction.get("meta") or {}
+
+    if meta.get("err") is not None:
+        return {}
+
+    changes = {}
+
+    for direction, balances in [
+        (-1, meta.get("preTokenBalances", [])),
+        (1, meta.get("postTokenBalances", []))
+    ]:
+        for balance in balances:
+            if balance.get("owner") != wallet_address:
+                continue
+
+            mint = balance["mint"]
+            token = balance["uiTokenAmount"]
+
+            if mint not in changes:
+                changes[mint] = {
+                    "amount": 0,
+                    "decimals": token["decimals"]
+                }
+
+            changes[mint]["amount"] += (
+                direction * int(token["amount"])
+            )
+
+    return {
+        mint: data
+        for mint, data in changes.items()
+        if data["amount"] != 0
+    }
+def get_quote_transfers(transaction, wallet_address, quote_account, quote_mint):
+    meta = transaction.get("meta") or {}
+
+    if meta.get("err") is not None:
+        return 0
+
+    total = 0
+
+    for group in meta.get("innerInstructions") or []:
+        for instruction in group.get("instructions", []):
+            parsed = instruction.get("parsed") or {}
+
+            if parsed.get("type") != "transferChecked":
+                continue
+
+            info = parsed.get("info", {})
+
+            if info.get("mint") != quote_mint:
+                continue
+
+            if info.get("source") != quote_account:
+                continue
+
+            if info.get("authority") != wallet_address:
+                continue
+
+            total += int(info["tokenAmount"]["amount"])
+
+    return total
+def get_quote_received(transaction, quote_account, quote_mint):
+    meta = transaction.get("meta") or {}
+
+    if meta.get("err") is not None:
+        return 0
+
+    total = 0
+
+    for group in meta.get("innerInstructions") or []:
+        for instruction in group.get("instructions", []):
+            parsed = instruction.get("parsed") or {}
+
+            if parsed.get("type") != "transferChecked":
+                continue
+
+            info = parsed.get("info", {})
+
+            if info.get("mint") != quote_mint:
+                continue
+
+            if info.get("destination") != quote_account:
+                continue
+
+            total += int(info["tokenAmount"]["amount"])
+
+    return total
+def classify_pumpswap_trade(base_mint, quote_mint, instruction_name):
+    if instruction_name not in ("buy", "buy_exact_quote_in", "sell"):
+        return None
+
+    is_buy = instruction_name != "sell"
+
+    if quote_mint in QUOTE_TOKENS and base_mint not in QUOTE_TOKENS:
+        return {
+            "side": "BUY" if is_buy else "SELL",
+            "token_mint": base_mint,
+            "payment_mint": quote_mint,
+            "token_account_index": 5,
+            "payment_account_index": 6
+        }
+
+    if base_mint in QUOTE_TOKENS and quote_mint not in QUOTE_TOKENS:
+        return {
+            "side": "SELL" if is_buy else "BUY",
+            "token_mint": quote_mint,
+            "payment_mint": base_mint,
+            "token_account_index": 6,
+            "payment_account_index": 5
+        }
+
+    return None
+def get_pumpswap_trades(transaction, wallet_address):
+    import base58
+    import hashlib
+
+    meta = transaction.get("meta") or {}
+
+    if meta.get("err") is not None:
+        return []
+
+    program_id = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+
+    discriminators = {
+        hashlib.sha256(("global:" + name).encode()).digest()[:8]: name
+        for name in ("buy", "buy_exact_quote_in", "sell")
+    }
+
+    message = transaction.get("transaction", {}).get("message", {})
+    instructions = list(message.get("instructions", []))
+
+    for group in meta.get("innerInstructions") or []:
+        instructions.extend(group.get("instructions", []))
+
+    trades = []
+
+    for instruction in instructions:
+        if instruction.get("programId") != program_id:
+            continue
+
+        accounts = instruction.get("accounts", [])
+
+        if len(accounts) < 9 or accounts[1] != wallet_address:
+            continue
+
+        try:
+            data = base58.b58decode(instruction.get("data", ""))
+        except (ValueError, TypeError):
+            continue
+
+        name = discriminators.get(data[:8])
+
+        if name is None:
+            continue
+
+        trade = classify_pumpswap_trade(
+            accounts[3], accounts[4], name
+        )
+
+        if trade is None:
+            continue
+
+        trade["wallet"] = wallet_address
+        trade["pool"] = accounts[0]
+        trade["instruction"] = name
+        trade["token_account"] = accounts[trade["token_account_index"]]
+        trade["payment_account"] = accounts[trade["payment_account_index"]]
+
+        trades.append(trade)
+
+    return trades
+def extract_trade_amounts(transaction, wallet_address):
+    trades = get_pumpswap_trades(transaction, wallet_address)
+
+    if len(trades) != 1:
+        return None
+
+    trade = trades[0]
+
+    changes = get_detailed_token_changes(
+        transaction, wallet_address
+    )
+
+    token = changes.get(trade["token_mint"])
+
+    if token is None:
+        return None
+
+    if trade["side"] == "BUY":
+        if token["amount"] <= 0:
+            return None
+
+        payment = get_quote_transfers(
+            transaction,
+            wallet_address,
+            trade["payment_account"],
+            trade["payment_mint"]
+        )
+
+    else:
+        if token["amount"] >= 0:
+            return None
+
+        payment = get_quote_received(
+            transaction,
+            trade["payment_account"],
+            trade["payment_mint"]
+        )
+
+    if payment <= 0:
+        return None
+
+    trade["token_amount_raw"] = abs(token["amount"])
+    trade["token_decimals"] = token["decimals"]
+    trade["quote_amount_raw"] = payment
+    trade["quote_decimals"] = (
+        9 if trade["payment_mint"] ==
+        "So11111111111111111111111111111111111111112"
+        else 6
+    )
+
+    return trade
+def get_wallet_network_fee(transaction, wallet_address):
+    meta = transaction.get("meta") or {}
+
+    message = transaction.get("transaction", {}).get("message", {})
+    accounts = message.get("accountKeys", [])
+
+    if not accounts:
+        return 0
+
+    payer = accounts[0]
+
+    if isinstance(payer, dict):
+        payer = payer.get("pubkey")
+
+    if payer != wallet_address:
+        return 0
+
+    return int(meta.get("fee", 0))
+def get_account_transfers(transaction, account, mint):
+    meta = transaction.get("meta") or {}
+
+    if meta.get("err") is not None:
+        return None
+
+    incoming = 0
+    outgoing = 0
+
+    message = transaction.get("transaction", {}).get("message", {})
+    instructions = list(message.get("instructions", []))
+
+    for group in meta.get("innerInstructions") or []:
+        instructions.extend(group.get("instructions", []))
+
+    for instruction in instructions:
+        if instruction.get("programId") not in (
+            "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+        ):
+            continue
+
+        parsed = instruction.get("parsed") or {}
+        info = parsed.get("info", {})
+
+        source = info.get("source")
+        destination = info.get("destination")
+
+        if account not in (source, destination):
+            continue
+
+        if parsed.get("type") == "transfer":
+            return None
+
+        if parsed.get("type") != "transferChecked":
+            continue
+
+        if info.get("mint") != mint:
+            return None
+
+        amount = int(info["tokenAmount"]["amount"])
+
+        if source == account:
+            outgoing += amount
+
+        if destination == account:
+            incoming += amount
+
+    return {
+        "incoming": incoming,
+        "outgoing": outgoing,
+        "net": incoming - outgoing
+    }
+def validate_trade_amounts(transaction, trade):
+    if trade is None:
+        return False
+
+    token = get_account_transfers(
+        transaction,
+        trade["token_account"],
+        trade["token_mint"]
+    )
+
+    payment = get_account_transfers(
+        transaction,
+        trade["payment_account"],
+        trade["payment_mint"]
+    )
+
+    if token is None or payment is None:
+        return False
+
+    token_amount = trade["token_amount_raw"]
+    quote_amount = trade["quote_amount_raw"]
+
+    if token_amount <= 0 or quote_amount <= 0:
+        return False
+
+    if trade["side"] == "BUY":
+        return (
+            token["incoming"] == token_amount
+            and token["outgoing"] == 0
+            and payment["outgoing"] == quote_amount
+            and payment["incoming"] == 0
+        )
+
+    if trade["side"] == "SELL":
+        return (
+            token["outgoing"] == token_amount
+            and token["incoming"] == 0
+            and payment["incoming"] == quote_amount
+            and payment["outgoing"] == 0
+        )
+
+    return False
+def get_isolated_swap_instructions(transaction, wallet_address):
+    import base58
+
+    program_id = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+    event_authority = "GS4CU59F31iL7aR2Q8zVS8DRrcRnXX1yjQ66TqNVQnaR"
+
+    swap_ids = {
+        "66063d1201daebea",
+        "c62e1552b4d9e870",
+        "33e685a4017f83ad"
+    }
+
+    meta = transaction.get("meta") or {}
+
+    if meta.get("err") is not None:
+        return None
+
+    message = transaction.get("transaction", {}).get("message", {})
+    outer = message.get("instructions", [])
+    groups = meta.get("innerInstructions") or []
+
+    matches = []
+
+    for index, instruction in enumerate(outer):
+        if instruction.get("programId") != program_id:
+            continue
+
+        accounts = instruction.get("accounts", [])
+
+        if len(accounts) < 9:
+            return None
+
+        try:
+            data = base58.b58decode(instruction.get("data", ""))
+        except (ValueError, TypeError):
+            return None
+
+        if data[:8].hex() not in swap_ids:
+            return None
+
+        if accounts[1] == wallet_address:
+            matches.append(index)
+
+    if len(matches) != 1:
+        return None
+
+    target_index = matches[0]
+    isolated = None
+
+    for group in groups:
+        instructions = group.get("instructions", [])
+
+        for instruction in instructions:
+            if instruction.get("programId") != program_id:
+                continue
+
+            try:
+                data = base58.b58decode(instruction.get("data", ""))
+            except (ValueError, TypeError):
+                return None
+
+            if data[:8].hex() != "e445a52e51cb9a1d":
+                return None
+
+            if instruction.get("accounts") != [event_authority]:
+                return None
+
+        if group.get("index") == target_index:
+            isolated = instructions
+
+    return isolated
+def validate_isolated_trade(transaction, trade):
+    if trade is None:
+        return False
+
+    if not validate_trade_amounts(transaction, trade):
+        return False
+
+    instructions = get_isolated_swap_instructions(
+        transaction,
+        trade["wallet"]
+    )
+
+    if not instructions:
+        return False
+
+    isolated_transaction = {
+        "meta": {
+            "err": None,
+            "innerInstructions": [
+                {"instructions": instructions}
+            ]
+        },
+        "transaction": {
+            "message": {
+                "instructions": []
+            }
+        }
+    }
+
+    return validate_trade_amounts(
+        isolated_transaction,
+        trade
+    )
+def save_whale_trade(transaction, wallet_address, signature):
+    from datetime import datetime, timezone
+
+    trade = extract_trade_amounts(
+        transaction,
+        wallet_address
+    )
+
+    if not validate_isolated_trade(transaction, trade):
+        return False
+
+    block_time = transaction.get("blockTime")
+
+    if block_time is None:
+        return False
+
+    traded_at = datetime.fromtimestamp(
+        block_time,
+        tz=timezone.utc
+    ).isoformat()
+
+    fee = get_wallet_network_fee(
+        transaction,
+        wallet_address
+    )
+
+    initialize_trade_history()
+
+    with closing(sqlite3.connect(DB_NAME)) as conn, conn:
+        cursor = conn.execute("""
+            INSERT INTO whale_trades (
+                wallet_address,
+                token_address,
+                signature,
+                side,
+                token_amount_raw,
+                token_decimals,
+                quote_mint,
+                quote_amount_raw,
+                quote_decimals,
+                fee_lamports,
+                traded_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(
+                wallet_address,
+                token_address,
+                signature,
+                side
+            ) DO NOTHING
+        """, (
+            wallet_address,
+            trade["token_mint"],
+            signature,
+            trade["side"],
+            str(trade["token_amount_raw"]),
+            trade["token_decimals"],
+            trade["payment_mint"],
+            str(trade["quote_amount_raw"]),
+            trade["quote_decimals"],
+            fee,
+            traded_at
+        ))
+
+        return cursor.rowcount == 1
 def main():
     initialize_whale()
     print("[WHALE] Waiting for verified wallet data.")
