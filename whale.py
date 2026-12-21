@@ -1479,13 +1479,25 @@ def classify_wallet_transaction(transaction, wallet_address):
         return "FAILED", None
 
     trade = extract_trade_amounts(
-        transaction,
-        wallet_address
+        transaction, wallet_address
     )
 
     if trade is not None:
         if validate_isolated_trade(transaction, trade):
             return "SAVED", trade
+
+    if (
+        is_administrative_transaction(
+            transaction, wallet_address
+        )
+        and validate_administrative_token_balances(
+            transaction
+        )
+        and validate_administrative_sol_balances(
+            transaction
+        )
+    ):
+        return "NO_TRADE", None
 
     return "UNSUPPORTED", None
 def store_queued_trade(transaction, queue_entry, trade):
@@ -1791,6 +1803,249 @@ def process_wallet_queue(
         "results": results,
         "retry_exhausted": exhausted
     }
+def is_administrative_instruction(instruction):
+    import base58
+
+    program = instruction.get("programId")
+
+    if program == "ComputeBudget111111111111111111111111111111":
+        return True
+
+    if program == "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA":
+        try:
+            data = base58.b58decode(
+                instruction.get("data", "")
+            )
+        except (ValueError, TypeError):
+            return False
+
+        accounts = instruction.get("accounts", [])
+
+        return (
+            data.hex() == "f945a4da9667548a"
+            and len(accounts) == 4
+            and accounts[2] ==
+            "GS4CU59F31iL7aR2Q8zVS8DRrcRnXX1yjQ66TqNVQnaR"
+            and accounts[3] == program
+        )
+
+    if program in (
+        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    ):
+        parsed = instruction.get("parsed") or {}
+        info = parsed.get("info") or {}
+
+        return (
+            parsed.get("type") == "closeAccount"
+            and all(
+                info.get(key)
+                for key in ("account", "destination", "owner")
+            )
+        )
+
+    return False
+def is_administrative_transaction(transaction, wallet_address):
+    import base58
+
+    if not isinstance(transaction, dict):
+        return False
+
+    meta = transaction.get("meta")
+
+    if not isinstance(meta, dict):
+        return False
+
+    if "err" not in meta or meta["err"] is not None:
+        return False
+
+    instructions = (
+        transaction.get("transaction", {})
+        .get("message", {})
+        .get("instructions", [])
+    )
+
+    if not instructions:
+        return False
+
+    if not all(
+        is_administrative_instruction(i)
+        for i in instructions
+    ):
+        return False
+
+    if get_detailed_token_changes(transaction, wallet_address):
+        return False
+
+    inner_groups = meta.get("innerInstructions")
+
+    if inner_groups is None:
+        return False
+
+    for group in inner_groups:
+        for instruction in group.get("instructions", []):
+            if instruction.get("programId") != (
+                "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+            ):
+                return False
+
+            if instruction.get("accounts") != [
+                "GS4CU59F31iL7aR2Q8zVS8DRrcRnXX1yjQ66TqNVQnaR"
+            ]:
+                return False
+
+            try:
+                data = base58.b58decode(
+                    instruction.get("data", "")
+                )
+            except (ValueError, TypeError):
+                return False
+
+            if data[:8].hex() != "e445a52e51cb9a1d":
+                return False
+
+    return True
+def validate_administrative_token_balances(transaction):
+    meta = transaction.get("meta") or {}
+
+    pre = meta.get("preTokenBalances")
+    post = meta.get("postTokenBalances")
+
+    if not isinstance(pre, list):
+        return False
+
+    if not isinstance(post, list):
+        return False
+
+    def build_balances(entries):
+        balances = {}
+
+        for entry in entries:
+            index = entry["accountIndex"]
+            mint = entry["mint"]
+            amount = int(entry["uiTokenAmount"]["amount"])
+            decimals = entry["uiTokenAmount"]["decimals"]
+            owner = entry.get("owner")
+
+            if index in balances or amount < 0:
+                raise ValueError("Invalid token balance")
+
+            balances[index] = (
+                mint, owner, decimals, amount
+            )
+
+        return balances
+
+    try:
+        before = build_balances(pre)
+        after = build_balances(post)
+
+        for index in set(before) | set(after):
+            old = before.get(index)
+            new = after.get(index)
+
+            if old is None:
+                if new[3] != 0:
+                    return False
+
+            elif new is None:
+                if old[3] != 0:
+                    return False
+
+            elif old != new:
+                return False
+
+    except (KeyError, TypeError, ValueError):
+        return False
+
+    return True
+def validate_administrative_sol_balances(transaction):
+    try:
+        meta = transaction["meta"]
+        message = transaction["transaction"]["message"]
+
+        keys = [
+            k["pubkey"] if isinstance(k, dict) else k
+            for k in message["accountKeys"]
+        ]
+
+        pre = meta["preBalances"]
+        post = meta["postBalances"]
+        fee = meta["fee"]
+
+        if not keys or len(set(keys)) != len(keys):
+            return False
+
+        if len(keys) != len(pre) or len(keys) != len(post):
+            return False
+
+        if type(fee) is not int or fee < 0:
+            return False
+
+        if any(
+            type(v) is not int or v < 0
+            for v in pre + post
+        ):
+            return False
+
+        before = dict(zip(keys, pre))
+        after = dict(zip(keys, post))
+
+        expected = {key: 0 for key in keys}
+        expected[keys[0]] -= fee
+
+        closed = set()
+
+        for instruction in message["instructions"]:
+            if not is_administrative_instruction(instruction):
+                return False
+
+            program = instruction["programId"]
+
+            if program == "ComputeBudget111111111111111111111111111111":
+                continue
+
+            if program == "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA":
+                destination = instruction["accounts"][0]
+                account = instruction["accounts"][1]
+
+            else:
+                info = instruction["parsed"]["info"]
+                account = info["account"]
+                destination = info["destination"]
+
+            if account == destination:
+                return False
+
+            if account in closed:
+                return False
+
+            if account not in before or destination not in before:
+                return False
+
+            if after[account] != 0:
+                return False
+
+            amount = before[account]
+
+            if amount <= 0:
+                return False
+
+            expected[account] -= amount
+            expected[destination] += amount
+
+            closed.add(account)
+
+        if not closed:
+            return False
+
+        return all(
+            after[key] - before[key] == expected[key]
+            for key in keys
+        )
+
+    except (KeyError, TypeError, ValueError, IndexError):
+        return False
 def main():
     initialize_whale()
     print("[WHALE] Waiting for verified wallet data.")
