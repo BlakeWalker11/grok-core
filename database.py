@@ -3,6 +3,7 @@ from pathlib import Path
 
 DB_NAME = Path(__file__).with_name("core.sqlite")
 
+
 def initialize_database():
     with sqlite3.connect(DB_NAME) as conn:
         conn.execute("""
@@ -17,14 +18,31 @@ def initialize_database():
                 volume_24h REAL,
                 buys_5m INTEGER,
                 sells_5m INTEGER,
-                scanned_at TEXT DEFAULT CURRENT_TIMESTAMP
+                scanned_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                pair_address TEXT,
+                dex_id TEXT
             )
         """)
 
+        columns = {
+            row[1] for row in conn.execute(
+                "PRAGMA table_info(token_snapshots)"
+            )
+        }
+
+        if "pair_address" not in columns:
+            conn.execute(
+                "ALTER TABLE token_snapshots ADD COLUMN pair_address TEXT"
+            )
+
+        if "dex_id" not in columns:
+            conn.execute(
+                "ALTER TABLE token_snapshots ADD COLUMN dex_id TEXT"
+            )
+
     print("[CORE] Database initialized successfully.")
 
-if __name__ == "__main__":
-    initialize_database()
+
 def save_token(pair):
     token = pair.get("baseToken") or {}
     trades = (pair.get("txns") or {}).get("m5") or {}
@@ -34,8 +52,8 @@ def save_token(pair):
             INSERT INTO token_snapshots (
                 address, name, symbol, price,
                 market_cap, liquidity, volume_24h,
-                buys_5m, sells_5m
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                buys_5m, sells_5m, pair_address, dex_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             token["address"],
             token.get("name"),
@@ -45,5 +63,11 @@ def save_token(pair):
             (pair.get("liquidity") or {}).get("usd"),
             (pair.get("volume") or {}).get("h24"),
             trades.get("buys", 0),
-            trades.get("sells", 0)
+            trades.get("sells", 0),
+            pair.get("pairAddress"),
+            pair.get("dexId")
         ))
+
+
+if __name__ == "__main__":
+    initialize_database()
