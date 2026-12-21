@@ -1036,6 +1036,761 @@ def calculate_wallet_pnl_30d(wallet_address):
         "blocked_tokens": sorted(blocked_tokens),
         "history_complete": False
     }
+def fetch_wallet_signatures(wallet_address, before=None, limit=100):
+    if not 1 <= limit <= 1000:
+        raise ValueError("Limit must be between 1 and 1000")
+
+    options = {
+        "limit": limit,
+        "commitment": "finalized"
+    }
+
+    if before is not None:
+        options["before"] = before
+
+    response = rpc_request({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getSignaturesForAddress",
+        "params": [wallet_address, options]
+    }).json()
+
+    if "error" in response:
+        raise RuntimeError(str(response["error"]))
+
+    result = response.get("result")
+
+    if not isinstance(result, list):
+        raise RuntimeError("Invalid signature response")
+
+    return result
+def fetch_wallet_transaction(signature):
+    response = rpc_request({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getTransaction",
+        "params": [
+            signature,
+            {
+                "encoding": "jsonParsed",
+                "commitment": "finalized",
+                "maxSupportedTransactionVersion": 1
+            }
+        ]
+    }).json()
+
+    if "error" in response:
+        raise RuntimeError(str(response["error"]))
+
+    result = response.get("result")
+
+    if result is None:
+        return None
+
+    if not isinstance(result, dict):
+        raise RuntimeError("Invalid transaction response")
+
+    return result
+def collect_wallet_signatures(
+    wallet_address,
+    max_pages=3,
+    page_size=100
+):
+    if max_pages <= 0:
+        raise ValueError("Max pages must be positive")
+
+    if not 1 <= page_size <= 1000:
+        raise ValueError("Invalid page size")
+
+    signatures = []
+    seen = set()
+    before = None
+    pages_fetched = 0
+    history_exhausted = False
+
+    for _ in range(max_pages):
+        page = fetch_wallet_signatures(
+            wallet_address,
+            before=before,
+            limit=page_size
+        )
+
+        pages_fetched += 1
+
+        if not page:
+            history_exhausted = True
+            break
+
+        for entry in page:
+            signature = entry["signature"]
+
+            if signature in seen:
+                raise RuntimeError("Duplicate signature detected")
+
+            seen.add(signature)
+            signatures.append(entry)
+
+        before = page[-1]["signature"]
+
+    return {
+        "wallet": wallet_address,
+        "signatures": signatures,
+        "signature_count": len(signatures),
+        "pages_fetched": pages_fetched,
+        "next_cursor": before,
+        "history_exhausted": history_exhausted
+    }
+def initialize_transaction_queue():
+    with closing(sqlite3.connect(DB_NAME)) as conn, conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS whale_transaction_queue (
+                wallet_address TEXT NOT NULL,
+                signature TEXT NOT NULL,
+                slot INTEGER NOT NULL,
+                block_time INTEGER,
+                status TEXT NOT NULL DEFAULT 'PENDING'
+                    CHECK(status IN (
+                        'PENDING',
+                        'SAVED',
+                        'UNSUPPORTED',
+                        'FAILED',
+                        'MISSING',
+                        'NO_TRADE'
+                    )),
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                discovered_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                processed_at TEXT,
+                PRIMARY KEY (wallet_address, signature)
+            )
+        """)
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_whale_queue_status
+            ON whale_transaction_queue (
+                wallet_address,
+                status,
+                slot
+            )
+        """)
+def enqueue_wallet_signatures(wallet_address, signatures):
+    initialize_transaction_queue()
+
+    added = 0
+
+    with closing(sqlite3.connect(DB_NAME)) as conn, conn:
+        for entry in signatures:
+            cursor = conn.execute("""
+                INSERT INTO whale_transaction_queue (
+                    wallet_address,
+                    signature,
+                    slot,
+                    block_time,
+                    status
+                )
+                VALUES (?, ?, ?, ?, 'PENDING')
+                ON CONFLICT(wallet_address, signature)
+                DO NOTHING
+            """, (
+                wallet_address,
+                entry["signature"],
+                entry["slot"],
+                entry.get("blockTime")
+            ))
+
+            added += cursor.rowcount
+
+    return added
+def initialize_wallet_scan_state():
+    with closing(sqlite3.connect(DB_NAME)) as conn, conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS whale_scan_state (
+                wallet_address TEXT PRIMARY KEY,
+                next_cursor TEXT,
+                pages_fetched INTEGER NOT NULL DEFAULT 0,
+                signatures_discovered INTEGER NOT NULL DEFAULT 0,
+                history_exhausted INTEGER NOT NULL DEFAULT 0
+                    CHECK(history_exhausted IN (0, 1)),
+                newest_signature TEXT,
+                oldest_slot INTEGER,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+def load_wallet_scan_state(wallet_address):
+    initialize_wallet_scan_state()
+
+    with closing(sqlite3.connect(DB_NAME)) as conn, conn:
+        conn.row_factory = sqlite3.Row
+
+        conn.execute("""
+            INSERT INTO whale_scan_state (wallet_address)
+            VALUES (?)
+            ON CONFLICT(wallet_address) DO NOTHING
+        """, (wallet_address,))
+
+        row = conn.execute("""
+            SELECT *
+            FROM whale_scan_state
+            WHERE wallet_address = ?
+        """, (wallet_address,)).fetchone()
+
+        return dict(row)
+def save_wallet_signature_page(wallet_address, page, expected_cursor):
+    initialize_transaction_queue()
+    initialize_wallet_scan_state()
+
+    with closing(sqlite3.connect(DB_NAME)) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN IMMEDIATE")
+
+        conn.execute("""
+            INSERT INTO whale_scan_state (wallet_address)
+            VALUES (?)
+            ON CONFLICT(wallet_address) DO NOTHING
+        """, (wallet_address,))
+
+        state = conn.execute("""
+            SELECT *
+            FROM whale_scan_state
+            WHERE wallet_address = ?
+        """, (wallet_address,)).fetchone()
+
+        if state["next_cursor"] != expected_cursor:
+            raise RuntimeError("Checkpoint cursor mismatch")
+
+        if state["history_exhausted"]:
+            raise RuntimeError("History already exhausted")
+
+        added = 0
+
+        for entry in page:
+            cursor = conn.execute("""
+                INSERT INTO whale_transaction_queue (
+                    wallet_address,
+                    signature,
+                    slot,
+                    block_time
+                )
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(wallet_address, signature)
+                DO NOTHING
+            """, (
+                wallet_address,
+                entry["signature"],
+                entry["slot"],
+                entry.get("blockTime")
+            ))
+
+            added += cursor.rowcount
+
+        next_cursor = expected_cursor
+        newest_signature = state["newest_signature"]
+        oldest_slot = state["oldest_slot"]
+
+        if page:
+            next_cursor = page[-1]["signature"]
+
+            if next_cursor == expected_cursor:
+                raise RuntimeError("Pagination cursor did not advance")
+
+            if newest_signature is None:
+                newest_signature = page[0]["signature"]
+
+            oldest_slot = page[-1]["slot"]
+
+        conn.execute("""
+            UPDATE whale_scan_state
+            SET next_cursor = ?,
+                pages_fetched = pages_fetched + 1,
+                signatures_discovered = signatures_discovered + ?,
+                history_exhausted = ?,
+                newest_signature = ?,
+                oldest_slot = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE wallet_address = ?
+        """, (
+            next_cursor,
+            added,
+            int(not page),
+            newest_signature,
+            oldest_slot,
+            wallet_address
+        ))
+
+        return added
+def scan_wallet_history(wallet_address, max_pages=3, page_size=100):
+    if max_pages <= 0:
+        raise ValueError("Max pages must be positive")
+
+    if not 1 <= page_size <= 1000:
+        raise ValueError("Invalid page size")
+
+    pages_scanned = 0
+    signatures_added = 0
+
+    for _ in range(max_pages):
+        state = load_wallet_scan_state(wallet_address)
+
+        if state["history_exhausted"]:
+            break
+
+        cursor = state["next_cursor"]
+
+        page = fetch_wallet_signatures(
+            wallet_address,
+            before=cursor,
+            limit=page_size
+        )
+
+        seen = set()
+        previous_slot = state["oldest_slot"]
+
+        for entry in page:
+            signature = entry["signature"]
+            slot = entry["slot"]
+
+            if signature in seen or signature == cursor:
+                raise RuntimeError("Duplicate signature detected")
+
+            if previous_slot is not None and slot > previous_slot:
+                raise RuntimeError("Invalid slot ordering")
+
+            seen.add(signature)
+            previous_slot = slot
+
+        added = save_wallet_signature_page(
+            wallet_address,
+            page,
+            cursor
+        )
+
+        signatures_added += added
+        pages_scanned += 1
+
+        if not page:
+            break
+
+    state = load_wallet_scan_state(wallet_address)
+
+    return {
+        "wallet": wallet_address,
+        "pages_scanned": pages_scanned,
+        "signatures_added": signatures_added,
+        "total_signatures": state["signatures_discovered"],
+        "next_cursor": state["next_cursor"],
+        "history_exhausted": bool(state["history_exhausted"])
+    }
+
+def load_pending_transactions(wallet_address, limit=20):
+    if not 1 <= limit <= 1000:
+        raise ValueError("Invalid transaction limit")
+
+    initialize_transaction_queue()
+
+    with closing(sqlite3.connect(DB_NAME)) as conn:
+        conn.row_factory = sqlite3.Row
+
+        rows = conn.execute("""
+            SELECT *
+            FROM whale_transaction_queue
+            WHERE wallet_address = ?
+              AND status = 'PENDING'
+            ORDER BY slot ASC, signature ASC
+            LIMIT ?
+        """, (wallet_address, limit)).fetchall()
+
+        return [dict(row) for row in rows]
+def update_transaction_status(
+    wallet_address,
+    signature,
+    status,
+    error=None
+):
+    valid_statuses = {
+        "PENDING",
+        "SAVED",
+        "UNSUPPORTED",
+        "FAILED",
+        "MISSING",
+        "NO_TRADE"
+    }
+
+    if status not in valid_statuses:
+        raise ValueError("Invalid transaction status")
+
+    initialize_transaction_queue()
+
+    with closing(sqlite3.connect(DB_NAME)) as conn, conn:
+        cursor = conn.execute("""
+            UPDATE whale_transaction_queue
+            SET status = ?,
+                attempts = attempts + 1,
+                last_error = ?,
+                processed_at = CASE
+                    WHEN ? = 'PENDING' THEN NULL
+                    ELSE CURRENT_TIMESTAMP
+                END
+            WHERE wallet_address = ?
+              AND signature = ?
+              AND status = 'PENDING'
+        """, (
+            status,
+            error,
+            status,
+            wallet_address,
+            signature
+        ))
+
+        return cursor.rowcount == 1
+def verify_transaction_identity(transaction, queue_entry):
+    if not isinstance(transaction, dict):
+        return False
+
+    if transaction.get("slot") != queue_entry["slot"]:
+        return False
+
+    signatures = transaction.get(
+        "transaction", {}
+    ).get("signatures", [])
+
+    if not signatures:
+        return False
+
+    if signatures[0] != queue_entry["signature"]:
+        return False
+
+    if not isinstance(transaction.get("meta"), dict):
+        return False
+
+    return True
+def classify_wallet_transaction(transaction, wallet_address):
+    if transaction is None:
+        return "MISSING", None
+
+    meta = transaction.get("meta")
+
+    if not isinstance(meta, dict):
+        return "UNSUPPORTED", None
+
+    if "err" not in meta:
+        return "UNSUPPORTED", None
+
+    if meta["err"] is not None:
+        return "FAILED", None
+
+    trade = extract_trade_amounts(
+        transaction,
+        wallet_address
+    )
+
+    if trade is not None:
+        if validate_isolated_trade(transaction, trade):
+            return "SAVED", trade
+
+    return "UNSUPPORTED", None
+def store_queued_trade(transaction, queue_entry, trade):
+    from datetime import datetime, timezone
+
+    wallet = queue_entry["wallet_address"]
+    signature = queue_entry["signature"]
+
+    if not verify_transaction_identity(transaction, queue_entry):
+        return False
+
+    if trade is None or trade["wallet"] != wallet:
+        return False
+
+    if trade != extract_trade_amounts(transaction, wallet):
+        return False
+
+    if not validate_isolated_trade(transaction, trade):
+        return False
+
+    block_time = transaction.get("blockTime")
+
+    if block_time is None:
+        return False
+
+    traded_at = datetime.fromtimestamp(
+        block_time, timezone.utc
+    ).isoformat()
+
+    fee = get_wallet_network_fee(transaction, wallet)
+
+    initialize_trade_history()
+    initialize_transaction_queue()
+
+    with closing(sqlite3.connect(DB_NAME)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+
+        row = conn.execute("""
+            SELECT status, slot
+            FROM whale_transaction_queue
+            WHERE wallet_address = ?
+              AND signature = ?
+        """, (wallet, signature)).fetchone()
+
+        if row is None or row[0] != "PENDING":
+            return False
+
+        if row[1] != transaction["slot"]:
+            return False
+
+        conn.execute("""
+            INSERT INTO whale_trades (
+                wallet_address,
+                token_address,
+                signature,
+                side,
+                token_amount_raw,
+                token_decimals,
+                quote_mint,
+                quote_amount_raw,
+                quote_decimals,
+                fee_lamports,
+                traded_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(
+                wallet_address,
+                token_address,
+                signature,
+                side
+            ) DO NOTHING
+        """, (
+            wallet,
+            trade["token_mint"],
+            signature,
+            trade["side"],
+            str(trade["token_amount_raw"]),
+            trade["token_decimals"],
+            trade["payment_mint"],
+            str(trade["quote_amount_raw"]),
+            trade["quote_decimals"],
+            fee,
+            traded_at
+        ))
+
+        conn.execute("""
+            UPDATE whale_transaction_queue
+            SET status = 'SAVED',
+                attempts = attempts + 1,
+                last_error = NULL,
+                processed_at = CURRENT_TIMESTAMP
+            WHERE wallet_address = ?
+              AND signature = ?
+        """, (wallet, signature))
+
+        return True
+def store_queued_trade(transaction, queue_entry, trade):
+    from datetime import datetime, timezone
+
+    wallet = queue_entry["wallet_address"]
+    signature = queue_entry["signature"]
+
+    if not verify_transaction_identity(transaction, queue_entry):
+        return False
+
+    if trade is None or trade["wallet"] != wallet:
+        return False
+
+    if trade != extract_trade_amounts(transaction, wallet):
+        return False
+
+    if not validate_isolated_trade(transaction, trade):
+        return False
+
+    block_time = transaction.get("blockTime")
+
+    if block_time is None:
+        return False
+
+    traded_at = datetime.fromtimestamp(
+        block_time, timezone.utc
+    ).isoformat()
+
+    fee = get_wallet_network_fee(transaction, wallet)
+
+    initialize_trade_history()
+    initialize_transaction_queue()
+
+    with closing(sqlite3.connect(DB_NAME)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+
+        row = conn.execute("""
+            SELECT status, slot
+            FROM whale_transaction_queue
+            WHERE wallet_address = ?
+              AND signature = ?
+        """, (wallet, signature)).fetchone()
+
+        if row is None or row[0] != "PENDING":
+            return False
+
+        if row[1] != transaction["slot"]:
+            return False
+
+        conn.execute("""
+            INSERT INTO whale_trades (
+                wallet_address,
+                token_address,
+                signature,
+                side,
+                token_amount_raw,
+                token_decimals,
+                quote_mint,
+                quote_amount_raw,
+                quote_decimals,
+                fee_lamports,
+                traded_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(
+                wallet_address,
+                token_address,
+                signature,
+                side
+            ) DO NOTHING
+        """, (
+            wallet,
+            trade["token_mint"],
+            signature,
+            trade["side"],
+            str(trade["token_amount_raw"]),
+            trade["token_decimals"],
+            trade["payment_mint"],
+            str(trade["quote_amount_raw"]),
+            trade["quote_decimals"],
+            fee,
+            traded_at
+        ))
+
+        conn.execute("""
+            UPDATE whale_transaction_queue
+            SET status = 'SAVED',
+                attempts = attempts + 1,
+                last_error = NULL,
+                processed_at = CURRENT_TIMESTAMP
+            WHERE wallet_address = ?
+              AND signature = ?
+        """, (wallet, signature))
+
+        return True
+def process_queued_transaction(queue_entry):
+    wallet = queue_entry["wallet_address"]
+    signature = queue_entry["signature"]
+
+    try:
+        transaction = fetch_wallet_transaction(signature)
+    except Exception as exc:
+        update_transaction_status(
+            wallet,
+            signature,
+            "PENDING",
+            str(exc)
+        )
+        return "RETRY"
+
+    if transaction is None:
+        update_transaction_status(
+            wallet,
+            signature,
+            "MISSING",
+            "Transaction unavailable"
+        )
+        return "MISSING"
+
+    if not verify_transaction_identity(
+        transaction,
+        queue_entry
+    ):
+        update_transaction_status(
+            wallet,
+            signature,
+            "PENDING",
+            "Transaction identity mismatch"
+        )
+        return "RETRY"
+
+    status, trade = classify_wallet_transaction(
+        transaction,
+        wallet
+    )
+
+    if status == "SAVED":
+        if store_queued_trade(
+            transaction,
+            queue_entry,
+            trade
+        ):
+            return "SAVED"
+
+        return "NOT_SAVED"
+
+    if update_transaction_status(
+        wallet,
+        signature,
+        status
+    ):
+        return status
+
+    return "NOT_UPDATED"
+def process_wallet_queue(
+    wallet_address,
+    limit=20,
+    max_attempts=3
+):
+    if max_attempts <= 0:
+        raise ValueError("Invalid retry limit")
+
+    initialize_transaction_queue()
+
+    with closing(sqlite3.connect(DB_NAME)) as conn:
+        conn.row_factory = sqlite3.Row
+
+        if not 1 <= limit <= 1000:
+            raise ValueError("Invalid batch limit")
+
+        rows = conn.execute("""
+            SELECT *
+            FROM whale_transaction_queue
+            WHERE wallet_address = ?
+              AND status = 'PENDING'
+              AND attempts < ?
+            ORDER BY slot ASC, signature ASC
+            LIMIT ?
+        """, (
+            wallet_address,
+            max_attempts,
+            limit
+        )).fetchall()
+
+        pending = [dict(row) for row in rows]
+
+    results = {}
+
+    for entry in pending:
+        outcome = process_queued_transaction(entry)
+        results[outcome] = results.get(outcome, 0) + 1
+
+    with closing(sqlite3.connect(DB_NAME)) as conn:
+        exhausted = conn.execute("""
+            SELECT COUNT(*)
+            FROM whale_transaction_queue
+            WHERE wallet_address = ?
+              AND status = 'PENDING'
+              AND attempts >= ?
+        """, (
+            wallet_address,
+            max_attempts
+        )).fetchone()[0]
+
+    return {
+        "wallet": wallet_address,
+        "processed": len(pending),
+        "results": results,
+        "retry_exhausted": exhausted
+    }
 def main():
     initialize_whale()
     print("[WHALE] Waiting for verified wallet data.")
