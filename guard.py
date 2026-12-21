@@ -111,7 +111,7 @@ def check_holders(address):
 
 
 
-def check_pool(pool_address, dex_id):
+def check_pool(pool_address, dex_id, token_address):
     if not pool_address:
         return ["Missing liquidity pool address"]
 
@@ -155,10 +155,59 @@ def check_pool(pool_address, dex_id):
         if len(raw_data) < 139:
             return ["Incomplete pool account data"]
 
-        lp_mint_bytes = raw_data[107:139]
-
         import base58
 
+        base_mint = base58.b58encode(raw_data[43:75]).decode()
+        quote_mint = base58.b58encode(raw_data[75:107]).decode()
+
+        if token_address not in (base_mint, quote_mint):
+            return ["Pool token address mismatch"]
+
+        print("[GUARD] Pool token address verified")
+
+        lp_mint_bytes = raw_data[107:139]
+        if len(raw_data) < 211:
+            return ["Incomplete pool vault data"]
+
+        base_vault = base58.b58encode(raw_data[139:171]).decode()
+        quote_vault = base58.b58encode(raw_data[171:203]).decode()
+
+        print("[GUARD] Base vault:", base_vault)
+        for vault, expected_mint in (
+            (base_vault, base_mint),
+            (quote_vault, quote_mint)
+        ):
+            vault_response = rpc_request({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getAccountInfo",
+                "params": [
+                    vault,
+                    {"encoding": "jsonParsed"}
+                ]
+            })
+
+            vault_account = vault_response.json()["result"]["value"]
+
+            if not vault_account:
+                return ["Liquidity vault missing"]
+
+            info = vault_account["data"]["parsed"]["info"]
+
+            if info["mint"] != expected_mint:
+                return ["Vault mint mismatch"]
+
+            if info["owner"] != pool_address:
+                return ["Vault ownership mismatch"]
+
+            balance = int(info["tokenAmount"]["amount"])
+
+            if balance <= 0:
+                return ["Empty liquidity vault"]
+
+            print("[GUARD] Vault balance:", balance)
+
+        print("[GUARD] Both liquidity vaults verified")
         lp_mint = base58.b58encode(lp_mint_bytes).decode("ascii")
 
         print("[GUARD] LP mint address:", lp_mint)
@@ -196,7 +245,8 @@ def check_pool(pool_address, dex_id):
 
         return ["Liquidity lock not yet verified"]
 
-    except Exception:
+    except Exception as error:
+        print("[GUARD] Pool error:", type(error).__name__)
         return ["Pool verification failed"]
 
 
@@ -222,7 +272,7 @@ def main():
 
         risks = check_authorities(address)
         risks.extend(check_holders(address))
-        risks.extend(check_pool(pool_address, dex_id))
+        risks.extend(check_pool(pool_address, dex_id, address))
 
         if risks:
             print("[GUARD] REJECTED:", ", ".join(risks))
