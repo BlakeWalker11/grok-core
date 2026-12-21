@@ -278,6 +278,20 @@ def main():
         risks.extend(check_holders(address))
         risks.extend(check_pool(pool_address, dex_id, address))
 
+        with sqlite3.connect(DB_NAME) as conn:
+            conn.execute("""
+                INSERT INTO guard_results (
+                    address, symbol, pair_address,
+                    passed, risks
+                ) VALUES (?, ?, ?, ?, ?)
+            """, (
+                address,
+                symbol,
+                pool_address,
+                int(not risks),
+                ", ".join(risks)
+                        ))
+
         if risks:
             print("[GUARD] REJECTED:", ", ".join(risks))
         else:

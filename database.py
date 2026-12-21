@@ -24,6 +24,18 @@ def initialize_database():
             )
         """)
 
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS guard_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                address TEXT NOT NULL,
+                symbol TEXT,
+                pair_address TEXT,
+                passed INTEGER NOT NULL CHECK (passed IN (0, 1)),
+                risks TEXT,
+                checked_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
         columns = {
             row[1] for row in conn.execute(
                 "PRAGMA table_info(token_snapshots)"
