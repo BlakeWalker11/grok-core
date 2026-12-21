@@ -812,6 +812,230 @@ def save_whale_trade(transaction, wallet_address, signature):
         ))
 
         return cursor.rowcount == 1
+def consume_fifo_lots(lots, quantity):
+    from fractions import Fraction
+
+    quantity = int(quantity)
+
+    if quantity <= 0:
+        return None
+
+    available = sum(lot["quantity"] for lot in lots)
+
+    if available < quantity:
+        return None
+
+    remaining = quantity
+    total_cost = Fraction(0)
+
+    while remaining > 0:
+        lot = lots[0]
+
+        used = min(remaining, lot["quantity"])
+
+        cost = (
+            Fraction(lot["cost"])
+            * used
+            / lot["quantity"]
+        )
+
+        total_cost += cost
+
+        lot["quantity"] -= used
+        lot["cost"] -= cost
+
+        remaining -= used
+
+        if lot["quantity"] == 0:
+            lots.pop(0)
+
+    return total_cost
+def apply_sol_trade(lots, trade):
+    from fractions import Fraction
+
+    sol_mint = "So11111111111111111111111111111111111111112"
+
+    if trade["quote_mint"] != sol_mint:
+        return None
+
+    if trade["quote_decimals"] != 9:
+        return None
+
+    quantity = int(trade["token_amount_raw"])
+    payment = int(trade["quote_amount_raw"])
+    fee = int(trade["fee_lamports"])
+
+    if quantity <= 0 or payment <= 0 or fee < 0:
+        return None
+
+    if trade["side"] == "BUY":
+        lots.append({
+            "quantity": quantity,
+            "cost": Fraction(payment + fee)
+        })
+
+        return {
+            "side": "BUY",
+            "realized_pnl": Fraction(0)
+        }
+
+    if trade["side"] == "SELL":
+        cost = consume_fifo_lots(lots, quantity)
+
+        if cost is None:
+            return None
+
+        profit = Fraction(payment - fee) - cost
+
+        return {
+            "side": "SELL",
+            "cost_basis": cost,
+            "realized_pnl": profit
+        }
+
+    return None
+def load_wallet_trades(wallet_address):
+    initialize_trade_history()
+
+    with closing(sqlite3.connect(DB_NAME)) as conn:
+        conn.row_factory = sqlite3.Row
+
+        rows = conn.execute("""
+            SELECT *
+            FROM whale_trades
+            WHERE wallet_address = ?
+            ORDER BY traded_at ASC, id ASC
+        """, (wallet_address,)).fetchall()
+
+        return [dict(row) for row in rows]
+def calculate_wallet_pnl(wallet_address):
+    from fractions import Fraction
+
+    trades = load_wallet_trades(wallet_address)
+
+    inventories = {}
+    blocked_tokens = set()
+
+    total_pnl = Fraction(0)
+    winning_sales = 0
+    losing_sales = 0
+    completed_sales = 0
+    skipped_trades = 0
+
+    for trade in trades:
+        token = trade["token_address"]
+
+        if token in blocked_tokens:
+            skipped_trades += 1
+            continue
+
+        lots = inventories.setdefault(token, [])
+
+        result = apply_sol_trade(lots, trade)
+
+        if result is None:
+            blocked_tokens.add(token)
+            skipped_trades += 1
+            continue
+
+        if result["side"] == "SELL":
+            profit = result["realized_pnl"]
+
+            total_pnl += profit
+            completed_sales += 1
+
+            if profit > 0:
+                winning_sales += 1
+            elif profit < 0:
+                losing_sales += 1
+
+    return {
+        "wallet": wallet_address,
+        "realized_pnl_lamports": total_pnl,
+        "realized_pnl_sol": float(total_pnl / 1000000000),
+        "completed_sales": completed_sales,
+        "winning_sales": winning_sales,
+        "losing_sales": losing_sales,
+        "skipped_trades": skipped_trades,
+        "blocked_tokens": sorted(blocked_tokens),
+        "history_complete": False
+    }
+def get_pnl_window(days=30):
+    from datetime import datetime, timezone, timedelta
+
+    if days <= 0:
+        raise ValueError("Days must be positive")
+
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=days)
+
+    return cutoff, now
+def calculate_wallet_pnl_30d(wallet_address):
+    from datetime import datetime
+    from fractions import Fraction
+
+    cutoff, now = get_pnl_window(30)
+
+    trades = load_wallet_trades(wallet_address)
+
+    inventories = {}
+    blocked_tokens = set()
+
+    total_pnl = Fraction(0)
+    winning_sales = 0
+    losing_sales = 0
+    completed_sales = 0
+    skipped_trades = 0
+
+    for trade in trades:
+        traded_at = datetime.fromisoformat(trade["traded_at"])
+
+        if traded_at > now:
+            continue
+
+        token = trade["token_address"]
+
+        if token in blocked_tokens:
+            skipped_trades += 1
+            continue
+
+        lots = inventories.setdefault(token, [])
+
+        result = apply_sol_trade(lots, trade)
+
+        if result is None:
+            blocked_tokens.add(token)
+            skipped_trades += 1
+            continue
+
+        if traded_at < cutoff:
+            continue
+
+        if result["side"] == "SELL":
+            profit = result["realized_pnl"]
+
+            total_pnl += profit
+            completed_sales += 1
+
+            if profit > 0:
+                winning_sales += 1
+            elif profit < 0:
+                losing_sales += 1
+
+    return {
+        "wallet": wallet_address,
+        "window_days": 30,
+        "window_start": cutoff.isoformat(),
+        "window_end": now.isoformat(),
+        "realized_pnl_lamports": total_pnl,
+        "realized_pnl_sol": float(total_pnl / 1000000000),
+        "completed_sales": completed_sales,
+        "winning_sales": winning_sales,
+        "losing_sales": losing_sales,
+        "skipped_trades": skipped_trades,
+        "blocked_tokens": sorted(blocked_tokens),
+        "history_complete": False
+    }
 def main():
     initialize_whale()
     print("[WHALE] Waiting for verified wallet data.")
