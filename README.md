@@ -13,6 +13,7 @@ python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 python main.py --status
 python main.py --readiness
+python main.py --preflight
 python main.py --once
 python main.py
 ```
@@ -55,6 +56,27 @@ signature anchor is flagged as a gap rather than ignored. Disable discovery
 by omitting the flag. The local kill command persists a veto. Live execution
 cannot be enabled by changing the veto.
 
+## Private local setup for Cardi
+
+On your own computer, run `python setup_local.py` after installing the
+dependencies. The wizard reads an existing local `.env`, prompts only for
+missing Helius/BotFather credentials with hidden input, and uses a random
+one-time private Telegram message to bind the chat owner (if not already
+configured). Existing owner IDs are never silently changed. Stop other
+processes polling the bot first. The wizard refuses webhook conflicts,
+never sends a Telegram message, and preserves existing environment file
+contents. Windows inherits the local directory's file permissions; use a
+private user folder. Do not run the wizard with secrets in chat, shell
+arguments, or Git. A setup success verifies Telegram identity/configuration,
+not RPC service availability.
+
+Run `python main.py --preflight` afterward to verify a finalized Helius slot,
+bot identity, webhook compatibility, and the configured private chat without
+sending messages or consuming updates. It prints status and exception types
+only, not credentials or private chat details; a successful connection check
+does not establish strategy readiness. This wizard and preflight have
+offline fixture tests, not a live credential or Telegram test.
+
 ## Optional read-only data integrations
 
 - `--sample-pools`: bounded recent PumpSwap creation-transaction sample,
@@ -67,6 +89,22 @@ cannot be enabled by changing the veto.
   concentration can fail the gate; a low concentration cannot establish
   independent beneficial ownership. Token-2022, incomplete or inconsistent
   evidence stays unknown. Requires additional RPC quota; off by default.
+- `--launch-audit`: one bounded developer-origin check per cycle for a
+  candidate passing the initial diagnostics. Uses up to two finalized
+  signature pages per address and up to four transaction lookups per phase,
+  within an additional 12-second request budget (network timeout overhead
+  may exceed it, so expired GUARD evidence remains rejected). Recognizes
+  the original direct signed Pump `create` / `create_v2` instructions;
+  validates creation identity, records the signature and declared creator,
+  and can certify signed activity older than 14 days if the declared
+  creator is also the launch signer. Direct holdings >=5% can fail;
+  smaller direct holdings cannot clear affiliated ownership. A differing
+  creator, incomplete history, unsupported instruction or uncertain RPC
+  response remains unknown. Results are stored atomically alongside the
+  GUARD result and exposed by `--candidate-report`. Opt-in; additional
+  Helius quota may apply. To enable in systemd set
+  `GROK_CORE_LAUNCH_AUDIT=1` in the protected environment file.
+  [Pump instruction schema](https://github.com/pump-fun/pump-public-docs/blob/main/idl/pump.json).
 - `--market`: records the SOL/USDC price and hourly change from the deepest
   matching DexScreener pair returned by the API. The runtime still stands down
   without verified account-level red-day evidence. Market snapshots are not
@@ -186,7 +224,7 @@ against Telegram; tests use mocked results.
 | Agent | Current state |
 |---|---|
 | SCOUT | DexScreener snapshot discovery; 5-minute USD-volume / hourly mean spike, durable queue (120); optional bounded on-chain pool creation sample; comprehensive stream and true reserve additions still unavailable. |
-| GUARD | Existing mint, holders and PumpSwap diagnostic checks, 14-check fail-closed policy with atomic per-check evidence, audit timestamps and rejection of legacy approvals. Optional bounded classic SPL wallet-address aggregation; low concentration does not prove low beneficial-owner concentration. On-chain sampled creation time used when matched. Unverified checks (including dated liquidity lock, sell simulation/tax, funding provenance, bundled launch, copycat) block entry. Stage-1 liquidity baseline. No assurance of token safety. |
+| GUARD | Existing mint, holders and PumpSwap diagnostic checks, 14-check fail-closed policy with atomic per-check evidence, audit timestamps and rejection of legacy approvals. Optional bounded signed launch audit and classic SPL wallet-address aggregation; low concentration does not prove low beneficial-owner concentration. On-chain sampled creation time used when matched. Unverified checks (including dated liquidity lock, sell simulation/tax, funding provenance, bundled launch, copycat) block entry. Creator age can now be proven for supported original signed launches; affiliated ownership remains unverified. Stage-1 liquidity baseline. No assurance of token safety. |
 | WHALE | Validated single direct PumpSwap trades, resumable backward and forward scans, bounded retries, queue and observation counts. Partial SOL FIFO estimates plus explicit coverage blockers, verified network-fee metadata and queue/trade reconciliation. Need wallet-wide complete history/cost basis, USD conversion, other venues and rug-link evidence to qualify or rank wallets. |
 | PULSE | Optional X exact-mint mention sampling, filtered and recorded as evidence; score unknown until normalization and other attention evidence are defined. |
 | SKEPTIC | Five evidence-based objection categories; unknown evidence blocks candidates. |
@@ -199,7 +237,7 @@ score weights, 0.78 cutoff, stage ceilings, stop, slippage and loss limits.
 Unspecified input normalization and trailing distance are intentionally not
 invented. The paper harness accepts only supplied hypothetical prices and
 policy evidence, has no wallet or RPC access, and uses only hypothetical fee and delay inputs. It does not model executable liquidity or actual trade fills. The replay harness itself does not operate
-automatically on market observations; the separate strict paper runtime does. The 102 offline tests cover selected invariants, read-only dashboard, owner aggregation and isolated replay. They are not live network tests or the original complete go-live break-test checklist.
+automatically on market observations; the separate strict paper runtime does. The 115 offline tests cover selected invariants, read-only dashboard, owner aggregation and isolated replay. They are not live network tests or the original complete go-live break-test checklist.
 
 Do not fund a wallet or use this repository for live trading. The original
 blueprint requires additional data providers, deployment, verified exchange

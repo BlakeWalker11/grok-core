@@ -183,8 +183,15 @@ def candidate_report(address):
                 SELECT check_name,outcome,source,detail,started_at,snapshot_id
                 FROM guard_evidence WHERE guard_result_id=? ORDER BY check_name
             """,(result["id"],))]
+        launch=None
+        if result and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='guard_launch_audits'").fetchone():
+            import json
+            audit=conn.execute("SELECT evidence_json FROM guard_launch_audits WHERE guard_result_id=? AND snapshot_id=?",
+                               (result["id"],snapshot["id"])).fetchone()
+            if audit:
+                launch=json.loads(audit[0])
         return {"address":address,"snapshot":dict(snapshot),"guard_result":dict(result) if result else None,
-                "evidence":evidence,"approved":is_guard_approved(address,snapshot["pair_address"]),
+                "evidence":evidence,"launch_audit":launch,"approved":is_guard_approved(address,snapshot["pair_address"]),
                 "not_an_execution_signal":True}
 
 

@@ -27,6 +27,12 @@ Then complete steps 3 and 4 below. The manual route is:
    `TELEGRAM_BOT_TOKEN` and `TELEGRAM_OWNER_ID` there, using your own bot
    credentials and verified numeric Telegram user ID. Leave both absent to keep
    Telegram disabled. Never share these values in chat or GitHub.
+   To check connections without sourcing secrets into a shell, run the
+   preflight with a temporary restricted service context (or the local
+   wizard/preflight on your own computer). The service environment is
+   not automatically loaded by a standalone shell. Do not pass secrets
+   as command arguments. Once the service is running, use its logs and
+   the owner-only `/status` command to confirm actual operation.
 4. Install `grok-core.service` in `/etc/systemd/system/`; run
    `sudo systemctl daemon-reload`, then
    `sudo systemctl enable --now grok-core.service`. Verify with
@@ -46,6 +52,10 @@ and `--discover` flags consume Helius quota and remain opt-in. The optional
 `--pulse-x` flag uses up to three X recent-search API requests per cycle; it
 requires locally configured `X_BEARER_TOKEN` and may incur API charges.
 Only enable it after reviewing provider costs and access.
+Optional `GROK_CORE_LAUNCH_AUDIT=1` enables one bounded finalized
+developer-origin audit per core cycle. It can prove signed wallet age
+and reject excessive direct developer holdings; it cannot establish
+beneficial-owner independence, clean funding history or absence of bundles.
 
 When Telegram is linked, monitoring errors and GUARD rejections have hourly
 alert throttles. A monitoring summary is queued from 07:30 UTC once per day

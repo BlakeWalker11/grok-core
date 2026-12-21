@@ -41,7 +41,7 @@ def load_settings():
 
 
 def api(settings, method, payload):
-    if method not in ("getUpdates", "sendMessage"):
+    if method not in ("getUpdates", "sendMessage", "getMe", "getChat", "getWebhookInfo"):
         raise ValueError("Unsupported Telegram method")
     # The token is never included in stored errors, replies or stdout.
     req = urllib.request.Request(

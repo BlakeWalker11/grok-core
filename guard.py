@@ -12,7 +12,7 @@ from configuration import db_path
 
 DB_NAME = db_path()
 
-def rpc_request(payload):
+def rpc_request(payload, *, deadline=None):
     allowed_read_methods = {
         "getSlot", "getAccountInfo", "getMultipleAccounts", "getBalance",
         "getTokenSupply", "getTokenLargestAccounts", "getTokenAccountsByOwner",
@@ -39,6 +39,26 @@ def rpc_request(payload):
     if not api_key:
         raise RuntimeError("Missing Helius API key")
     rpc_url = f"https://mainnet.helius-rpc.com/?api-key={api_key}"
+    if deadline is not None:
+        # One bounded read for launch diagnostics; no retry can silently extend its budget.
+        import json
+        remaining=deadline-time.monotonic()
+        if remaining<=0:
+            raise TimeoutError("Launch evidence budget exhausted")
+        timeout=min(remaining,3)
+        with requests.post(rpc_url,json=payload,timeout=(timeout,timeout),stream=True) as response:
+            response.raise_for_status()
+            chunks=bytearray()
+            for chunk in response.iter_content(chunk_size=65536):
+                if len(chunks)+len(chunk)>4_000_000 or time.monotonic()>deadline:
+                    raise RuntimeError("Launch evidence response exceeded bound")
+                chunks.extend(chunk)
+            if time.monotonic()>deadline:
+                raise TimeoutError("Launch evidence budget exhausted")
+            class BoundedResponse:
+                def json(self):
+                    return json.loads(chunks)
+            return BoundedResponse()
     for attempt in range(1 if large_scan else 5):
         try:
             if large_scan:
@@ -309,7 +329,7 @@ def check_pool(pool_address, dex_id, token_address):
 
 
 
-def build_evidence(authorities, holders, pool, created, liquidity, now, owner_evidence=None, chain_created=None):
+def build_evidence(authorities, holders, pool, created, liquidity, now, owner_evidence=None, chain_created=None, launch=None):
     """Record each configured gate separately. Diagnostics are not proof."""
     checks = dict.fromkeys(GUARD_CHECKS)
     evidence = {k: ("unavailable", "No validated provider for this check") for k in checks}
@@ -338,6 +358,13 @@ def build_evidence(authorities, holders, pool, created, liquidity, now, owner_ev
     if not pool and type(liquidity) in (int,float) and math.isfinite(liquidity) and liquidity>=0:
         record("stage_liquidity",liquidity>=float(STAGES[1].minimum_liquidity),
                "DexScreener USD liquidity","Stage 1 snapshot threshold")
+    if launch is not None:
+        for key in ("dev_wallet_gt_14d","dev_lt_5pct"):
+            if key in launch["checks"]:
+                value,source,detail=launch["checks"][key]
+                record(key,value,source,detail)
+            else:
+                record(key,None,"Finalized launch evidence",launch["reason"])
     return checks,evidence
 
 def creation_time(pool_address,address):
@@ -352,7 +379,7 @@ def creation_time(pool_address,address):
         return None
 
 
-def main(owner_scan=False):
+def main(owner_scan=False,launch_audit=False):
     import database
     database.initialize_database()
     print("[GUARD] Running security checks...")
@@ -371,6 +398,7 @@ def main(owner_scan=False):
         """).fetchall()
 
     scan_available=owner_scan
+    launch_available=launch_audit
     for address, symbol, pool_address, dex_id, created, liquidity, snapshot_id in tokens:
         print("-" * 45)
         print("Token:", symbol)
@@ -385,8 +413,14 @@ def main(owner_scan=False):
             from holder_evidence import scan
             scan_available=False
             owner_evidence=scan(address,rpc_request)
+        launch=None
+        if launch_available and not authorities and not holders and not pool:
+            import launch_evidence
+            launch_available=False
+            deadline=time.monotonic()+12
+            launch=launch_evidence.assess(address,lambda payload: rpc_request(payload,deadline=deadline))
         checks,evidence = build_evidence(authorities,holders,pool,created,liquidity,time.time(),
-                                         owner_evidence,creation_time(pool_address,address))
+                                         owner_evidence,creation_time(pool_address,address),launch)
         verdict = evaluate_guard(checks)
         risks = authorities + holders + pool
         if not 0 <= time.time()-started_at <= GUARD_TTL_SECONDS:
@@ -417,6 +451,17 @@ def main(owner_scan=False):
             """, [(result.lastrowid,snapshot_id,key,
                     "PASS" if checks[key] is True else "FAIL" if checks[key] is False else "UNKNOWN",
                     *evidence[key],started_at) for key in GUARD_CHECKS])
+            if launch is not None:
+                import json
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS guard_launch_audits(
+                        guard_result_id INTEGER PRIMARY KEY REFERENCES guard_results(id),
+                        snapshot_id INTEGER NOT NULL REFERENCES token_snapshots(id),
+                        evidence_json TEXT NOT NULL
+                    )
+                """)
+                conn.execute("INSERT INTO guard_launch_audits VALUES(?,?,?)",
+                             (result.lastrowid,snapshot_id,json.dumps(launch)))
             conn.execute("""
                 UPDATE core_candidates SET state=?,reason=?,updated_at=CURRENT_TIMESTAMP WHERE snapshot_id=?
             """,("KILLED" if risks else "REVIEW",", ".join(risks) if risks else "Guard evidence passed",snapshot_id))
