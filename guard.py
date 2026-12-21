@@ -231,7 +231,7 @@ def check_pool(pool_address, dex_id, token_address):
             raw_data[203:211], "little"
         )
 
-        print("[GUARD] Internal LP supply:", pool_lp_supply)
+        burned_pct = (1 - lp_supply / pool_lp_supply) * 100
 
         if pool_lp_supply <= 0:
             return ["Invalid internal LP supply"]
@@ -243,7 +243,11 @@ def check_pool(pool_address, dex_id, token_address):
 
         print(f"[GUARD] LP burned: {burned_pct:.2f}%")
 
-        return ["Liquidity lock not yet verified"]
+        if lp_supply != 0:
+            return ["Outstanding LP tokens detected"]
+
+        print("[GUARD] LP burn check passed")
+        return []
 
     except Exception as error:
         print("[GUARD] Pool error:", type(error).__name__)
