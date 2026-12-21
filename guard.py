@@ -109,26 +109,83 @@ def check_holders(address):
         return ["Ownership verification failed"]
 
 
+
+
+def check_pool(pool_address, dex_id):
+    if not pool_address:
+        return ["Missing liquidity pool address"]
+
+    if dex_id != "pumpswap":
+        return ["Unsupported DEX"]
+
+    try:
+        response = rpc_request({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getAccountInfo",
+            "params": [
+                pool_address,
+                {"encoding": "base64"}
+            ]
+        })
+
+        account = response.json()["result"]["value"]
+
+        if not account:
+            return ["Liquidity pool does not exist"]
+
+        pumpswap_program = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+
+        if account.get("owner") != pumpswap_program:
+            return ["Invalid pool program owner"]
+
+        print("[GUARD] PumpSwap ownership verified")
+
+        import base64
+        import hashlib
+
+        raw_data = base64.b64decode(account["data"][0])
+        expected = hashlib.sha256(b"account:Pool").digest()[:8]
+
+        if raw_data[:8] != expected:
+            return ["Invalid PumpSwap pool account type"]
+
+        print("[GUARD] Pool account type verified")
+
+        return ["Liquidity lock not yet verified"]
+
+    except Exception:
+        return ["Pool verification failed"]
+
+
 def main():
     print("[GUARD] Running security checks...")
+
     with sqlite3.connect(DB_NAME) as conn:
         tokens = conn.execute("""
-            SELECT DISTINCT address, symbol
+        SELECT address, symbol, pair_address, dex_id
             FROM token_snapshots
+            WHERE id IN (
+                SELECT MAX(id)
+                FROM token_snapshots
+                GROUP BY address
+            )
+            ORDER BY id DESC
             LIMIT 120
         """).fetchall()
 
-    for address, symbol in tokens:
+    for address, symbol, pool_address, dex_id in tokens:
         print("-" * 45)
         print("Token:", symbol)
 
         risks = check_authorities(address)
         risks.extend(check_holders(address))
+        risks.extend(check_pool(pool_address, dex_id))
 
         if risks:
             print("[GUARD] REJECTED:", ", ".join(risks))
         else:
-            print("[GUARD] Authority checks passed")
+            print("[GUARD] Current security checks passed")
 
         time.sleep(1)
 
