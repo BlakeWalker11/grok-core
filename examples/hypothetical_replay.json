@@ -1,0 +1,89 @@
+{
+  "mode": "HYPOTHETICAL_PAPER_ONLY",
+  "starting_balance": "1000",
+  "fee_bps": "10",
+  "trailing_pct": "0.10",
+  "events": [
+    {
+      "kind": "enter",
+      "at": 3600,
+      "token": "FIXTURE",
+      "reference_price": "1",
+      "fill_price": "1",
+      "delay_seconds": 0,
+      "liquidity": "50000",
+      "marks": {},
+      "boss_block": false,
+      "sol_1h_change": "0",
+      "hypothetical_evidence": {
+        "checks": {
+          "mint_revoked": true,
+          "freeze_revoked": true,
+          "lp_locked_30d": true,
+          "sell_simulation": true,
+          "sell_tax_lt_5pct": true,
+          "top10_lt_25pct": true,
+          "dev_lt_5pct": true,
+          "unbundled_launch": true,
+          "dev_wallet_gt_14d": true,
+          "dev_funding_not_rug": true,
+          "top3_funding_days_distinct": true,
+          "not_copycat": true,
+          "pool_gt_90s": true,
+          "stage_liquidity": true
+        },
+        "guard_age": 1,
+        "components": {
+          "flow": "1",
+          "whale": "1",
+          "depth": "1",
+          "pulse": "1",
+          "age": "1"
+        },
+        "qualified_cluster": true,
+        "objections": []
+      }
+    },
+    {
+      "kind": "mark",
+      "at": 7200,
+      "marks": {
+        "FIXTURE": "1.30"
+      },
+      "sol_1h_change": "0"
+    },
+    {
+      "kind": "mark",
+      "at": 10800,
+      "marks": {
+        "FIXTURE": "1.70"
+      },
+      "sol_1h_change": "0"
+    },
+    {
+      "kind": "mark",
+      "at": 14400,
+      "marks": {
+        "FIXTURE": "2.50"
+      },
+      "sol_1h_change": "0"
+    },
+    {
+      "kind": "day_close",
+      "at": 86400,
+      "marks": {},
+      "sol_1h_change": "0"
+    },
+    {
+      "kind": "vault_reserve",
+      "at": 111600,
+      "marks": {},
+      "sol_1h_change": "0"
+    },
+    {
+      "kind": "kill",
+      "at": 111601,
+      "marks": {}
+    }
+  ]
+}

@@ -30,6 +30,7 @@ python main.py --unwatch PUBLIC_WALLET_ADDRESS
 python main.py --retry PUBLIC_WALLET_ADDRESS
 python main.py --discover
 python main.py --kill
+python main.py --candidate-report PUBLIC_MINT_ADDRESS
 ```
 
 `--discover` samples a few validated direct PumpSwap purchases from recent
@@ -44,6 +45,45 @@ signature anchor is flagged as a gap rather than ignored. Disable discovery
 by omitting the flag. The local kill command persists a veto. Live execution
 cannot be enabled by changing the veto.
 
+## Optional read-only data integrations
+
+- `--sample-pools`: bounded recent PumpSwap creation-transaction sample,
+  verified against the documented instruction ID; matches observed pool and
+  mint addresses against DexScreener. Not a complete streaming feed or proof
+  of reserve additions. Consumes additional Helius quota.
+- `--market`: records the SOL/USDC price and hourly change from the deepest
+  matching DexScreener pair returned by the API. The runtime still stands down
+  without verified account-level red-day evidence. Market snapshots are not
+  executable quotes.
+- `--pulse-x`: optional exact public mint mention sampling from X recent
+  search (up to three candidate mints per cycle), with account creation-time
+  and duplicate-text filtering. Requires a locally configured
+  `X_BEARER_TOKEN`. Review provider quota/pricing before enabling. The PULSE
+  score stays unknown because holder growth, spam detection and normalization
+  remain incomplete. No raw posts or author identities are saved.
+
+## Isolated hypothetical replay
+
+```text
+python replay.py examples/hypothetical_replay.json
+```
+
+The example uses entirely invented prices, explicitly hypothetical approvals,
+a 10 basis-point example fee and a 10% example trailing distance. These are
+fixture assumptions, not production settings or a return forecast. The
+replay runs in a new temporary SQLite database; it does not read the monitoring
+database or contact any market. Specify fee assumptions and optional trailing
+distance per scenario. It models simulated entry and exit fees, adverse
+observed-price stops, tier exits, marked daily loss, stage promotions/demotions,
+UTC-midnight boundaries and the 20% allocation from the prior day's positive
+realized simulated PnL at or after 07:00 UTC. The simulated reserve is bookkeeping
+only. No real transfer is possible. A lost or missing quote is never fabricated.
+
+The original blueprint did not specify a timezone or trailing distance; UTC
+is the documented scheduling choice for this implementation and trailing
+distance is supplied only as an explicit replay assumption. Real fills,
+market impact, availability and actual fees are still not modeled.
+
 ## Optional Telegram and Ubuntu service
 
 The optional `python main.py --telegram` monitoring process accepts only recent
@@ -52,7 +92,7 @@ private commands from the numeric account ID set in `TELEGRAM_OWNER_ID` and uses
 share or commit them. `/kill` persists the veto, `/status` reports monitoring
 mode, and `restart` requests a supervised process restart while retaining the
 veto. Telegram controls are disabled by default and cannot activate live orders.
-See [deployment instructions](deploy/README.md) for the systemd config. The
+See [deployment instructions](deploy/README.md) for the systemd config. The service uses a separate restricted state directory with an explicit `GROK_CORE_DB` path and a read-only code checkout. Telegram's durable outbox provides throttled monitoring alerts and a prior-day summary after 07:30 UTC. The
 server has not been provisioned and the bot has not been linked or tested
 against Telegram; tests use mocked results.
 
@@ -60,23 +100,21 @@ against Telegram; tests use mocked results.
 
 | Agent | Current state |
 |---|---|
-| SCOUT | DexScreener snapshot discovery; 5-minute USD-volume / hourly mean spike, durable queue (120); new-pool feed and true reserve additions not verified. |
+| SCOUT | DexScreener snapshot discovery; 5-minute USD-volume / hourly mean spike, durable queue (120); optional bounded on-chain pool creation sample; comprehensive stream and true reserve additions still unavailable. |
 | GUARD | Existing mint, holders and PumpSwap diagnostic checks, 14-check fail-closed policy with atomic per-check evidence, audit timestamps and rejection of legacy approvals. Low token-account concentration does not prove low beneficial-owner concentration. Unverified checks (including dated liquidity lock, sell simulation/tax, funding provenance, bundled launch, copycat) block entry. Stage-1 liquidity baseline. No assurance of token safety. |
 | WHALE | Validated single direct PumpSwap trades, resumable backward and forward scans, bounded retries, queue and observation counts. Partial SOL FIFO estimates plus explicit coverage blockers, verified network-fee metadata and queue/trade reconciliation. Need wallet-wide complete history/cost basis, USD conversion, other venues and rug-link evidence to qualify or rank wallets. |
-| PULSE | Evidence filter; score unknown until verified social feed and normalization are defined. |
+| PULSE | Optional X exact-mint mention sampling, filtered and recorded as evidence; score unknown until normalization and other attention evidence are defined. |
 | SKEPTIC | Five evidence-based objection categories; unknown evidence blocks candidates. |
-| SNIPER | Disabled live execution; pure entry policy and offline paper simulator. |
-| BANKER | Offline simulation of tier exits, stop-to-entry and kill; real trailing distance, fees, daily rollovers, vault deposits and execution adapter not completed. |
-| BOSS | Local persistent veto; optional owner-only Telegram polling, kill/status/restart and replay protection. Ubuntu systemd configuration provided. Actual Telegram and server deployment, alerts and scheduled ledger not tested/configured. |
+| SNIPER | Disabled live execution; pure entry policy and isolated deterministic offline replay. |
+| BANKER | Offline simulation of tier exits, stop-to-entry, optional explicitly supplied trail/fees, daily loss, UTC rollover, stage ladder, simulated vault reserve and kill. Actual execution unavailable. |
+| BOSS | Local persistent veto; optional owner-only Telegram polling, kill/status/restart and replay protection. Ubuntu systemd configuration provided. Durable throttled monitoring alerts and daily monitoring summary. Actual Telegram and server deployment not tested/configured; real trade event notifications unavailable. |
 
 The policy constants in `risk.py` and `stages.py` preserve the original
 score weights, 0.78 cutoff, stage ceilings, stop, slippage and loss limits.
 Unspecified input normalization and trailing distance are intentionally not
 invented. The paper harness accepts only supplied hypothetical prices and
-policy evidence, has no wallet or RPC access, and does not model real fees,
-latency, executable liquidity, or actual trade fills. It does not operate
-automatically on market observations. Offline tests demonstrate selected
-invariants, not the original complete go-live break-test checklist.
+policy evidence, has no wallet or RPC access, and uses only hypothetical fee and delay inputs. It does not model executable liquidity or actual trade fills. It does not operate
+automatically on market observations. Offline tests cover selected invariants and isolated replay. They are not live network tests or the original complete go-live break-test checklist.
 
 Do not fund a wallet or use this repository for live trading. The original
 blueprint requires additional data providers, deployment, verified exchange

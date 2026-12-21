@@ -3,7 +3,9 @@ from contextlib import closing
 from pathlib import Path
 import sqlite3
 
-DB_NAME=Path(__file__).with_name("core.sqlite")
+from configuration import db_path
+
+DB_NAME = db_path()
 
 def set_veto(enabled,reason):
     with closing(sqlite3.connect(DB_NAME)) as conn,conn:

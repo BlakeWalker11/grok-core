@@ -7,9 +7,12 @@ in monitoring mode. It does not perform swaps or require wallet keys.
    3.12+ and a virtual environment under `/opt/grok-core/.venv`. Check out the
    reviewed monitoring branch to `/opt/grok-core`; install requirements and
    run the offline tests.
-2. Make the checkout and database directory writable by the service account.
-   Keep shared access to the checkout and SQLite database restricted (0700
-   directory; 0600 database). Keep secrets out of Git.
+2. Keep the checkout and virtual environment root-owned, readable/executable by
+   the service account but not writable by it. The service creates a separate
+   0700 state directory at `/var/lib/grok-core` and uses
+   `GROK_CORE_DB=/var/lib/grok-core/core.sqlite`; the code cannot be modified by
+   the runtime account. Keep secrets out of Git. If migrating the old database,
+   stop the service and make a SQLite-consistent backup first.
 3. Create `/etc/grok-core.env` owned by root with permissions 0600. Set
    `HELIUS_API_KEY` there. To enable optional Telegram controls, set
    `TELEGRAM_BOT_TOKEN` and `TELEGRAM_OWNER_ID` there, using your own bot
@@ -28,7 +31,17 @@ a process restart at the end of the current cycle. The supervisor restarts
 the service. No command enables live trading. Only one process should
 poll a given bot. Telegram's API is documented at https://core.telegram.org/bots/api .
 
-The runtime logs exception types rather than credential-bearing URLs.
+The runtime logs exception types rather than credential-bearing URLs. The
+service includes read-only SOL market observations. Additional `--sample-pools`
+and `--discover` flags consume Helius quota and remain opt-in. The optional
+`--pulse-x` flag uses up to three X recent-search API requests per cycle; it
+requires locally configured `X_BEARER_TOKEN` and may incur API charges.
+Only enable it after reviewing provider costs and access.
+
+When Telegram is linked, monitoring errors and GUARD rejections have hourly
+alert throttles. A monitoring summary is queued from 07:30 UTC once per day
+for the prior UTC day. Notifications can be retried; an uncertain network
+failure can cause duplicate delivery. The summary is not a trading ledger.
 This deployment file and Telegram mocks have not been exercised on an actual
 server or real Telegram bot; check logs and test owner/non-owner access before
-relying on the controls. Alerts, daily ledger and live execution remain absent.
+relying on the controls. Real fill/loss alerts, actual vault transfers and live execution remain absent.

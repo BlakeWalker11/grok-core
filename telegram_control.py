@@ -15,6 +15,7 @@ import time
 import urllib.request
 
 import boss
+import notifications
 
 
 @dataclass(frozen=True)
@@ -172,6 +173,9 @@ def start(shutdown, restart_requested):
             try:
                 poll_once(settings,restart_requested)
                 boss.channel_status("telegram","CONNECTED")
+                notifications.collect()
+                notifications.flush(lambda message: api(settings,"sendMessage",
+                                    {"chat_id":settings.owner_id,"text":message}))
                 shutdown.wait(1)
             except Exception as exc:
                 print("[BOSS] Telegram poll failed:",type(exc).__name__)

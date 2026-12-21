@@ -2,7 +2,9 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 from guard import rpc_request
-DB_NAME = Path(__file__).with_name("core.sqlite")
+from configuration import db_path
+
+DB_NAME = db_path()
 
 
 def initialize_whale():

@@ -10,7 +10,10 @@ Group=grokcore
 WorkingDirectory=/opt/grok-core
 EnvironmentFile=/etc/grok-core.env
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/grok-core/.venv/bin/python /opt/grok-core/main.py --telegram
+StateDirectory=grok-core
+StateDirectoryMode=0700
+Environment=GROK_CORE_DB=/var/lib/grok-core/core.sqlite
+ExecStart=/opt/grok-core/.venv/bin/python /opt/grok-core/main.py --telegram --market
 Restart=always
 RestartSec=10
 TimeoutStopSec=35
@@ -18,7 +21,6 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/opt/grok-core
 UMask=0077
 
 [Install]

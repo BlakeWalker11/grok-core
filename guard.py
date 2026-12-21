@@ -8,7 +8,9 @@ from decision import GUARD_CHECKS, evaluate_guard
 from stages import STAGES
 from risk import GUARD_TTL_SECONDS
 
-DB_NAME = Path(__file__).with_name("core.sqlite")
+from configuration import db_path
+
+DB_NAME = db_path()
 
 def rpc_request(payload):
     allowed_read_methods = {

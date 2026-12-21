@@ -4,7 +4,9 @@ from contextlib import closing
 from risk import MAX_CANDIDATES, GUARD_TTL_SECONDS
 from decision import GUARD_CHECKS
 
-DB_NAME = Path(__file__).with_name("core.sqlite")
+from configuration import db_path
+
+DB_NAME = db_path()
 
 
 def initialize_database():
@@ -159,6 +161,31 @@ def is_guard_approved(address, pair_address):
             )
     except sqlite3.Error:
         return False
+
+
+def candidate_report(address):
+    """Read-only latest snapshot, candidate disposition and detailed evidence."""
+    with closing(sqlite3.connect(DB_NAME)) as conn:
+        conn.row_factory=sqlite3.Row
+        snapshot=conn.execute("""
+            SELECT t.*,c.state,c.reason FROM token_snapshots t
+            LEFT JOIN core_candidates c ON c.snapshot_id=t.id
+            WHERE t.address=? ORDER BY t.id DESC LIMIT 1
+        """,(address,)).fetchone()
+        if not snapshot:
+            return {"address":address,"status":"NO_SNAPSHOT","approved":False}
+        result=conn.execute("""
+            SELECT * FROM guard_results WHERE address=? ORDER BY id DESC LIMIT 1
+        """,(address,)).fetchone()
+        evidence=[]
+        if result:
+            evidence=[dict(r) for r in conn.execute("""
+                SELECT check_name,outcome,source,detail,started_at,snapshot_id
+                FROM guard_evidence WHERE guard_result_id=? ORDER BY check_name
+            """,(result["id"],))]
+        return {"address":address,"snapshot":dict(snapshot),"guard_result":dict(result) if result else None,
+                "evidence":evidence,"approved":is_guard_approved(address,snapshot["pair_address"]),
+                "not_an_execution_signal":True}
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ import sniper
 import banker
 import boss
 import telegram_control
+import market_context
 
 
 def initialize():
@@ -38,12 +39,14 @@ def record_stage(stage, success, error=None):
         """,(stage,int(success),error))
 
 
-def run_cycle(discover=False):
+def run_cycle(discover=False,sample_pools=False,observe_market=False,pulse_x=False):
     results = {}
+    if observe_market:
+        market_context.observe()
     for name, handler in (
-        ("SCOUT", scout.main), ("GUARD", guard.main),
+        ("SCOUT", lambda: scout.main(sample_pools=sample_pools)), ("GUARD", guard.main),
         ("WHALE", lambda: whale_monitor.run_cycle(discover=discover)),
-        ("PULSE",pulse.main),("SKEPTIC",skeptic.main),
+        ("PULSE",lambda: pulse.main(enable_x=pulse_x)),("SKEPTIC",skeptic.main),
         ("SNIPER",sniper.main),("BANKER",banker.main),("BOSS",boss.main),
     ):
         print(f"[CORE] Starting {name}")
@@ -71,7 +74,7 @@ def status():
         candidates=dict(conn.execute("SELECT state,COUNT(*) FROM core_candidates GROUP BY state"))
     return {"mode":"MONITOR_ONLY","live_trading":False,"stages":stages,
             "token_snapshots":snapshots,"guard_results":guard_count,"candidates":candidates,
-            "whale":whale_monitor.status(),"boss":boss.main()}
+            "whale":whale_monitor.status(),"boss":boss.main(),"market":market_context.status()}
 
 
 def main(argv=None):
@@ -84,9 +87,13 @@ def main(argv=None):
     actions.add_argument("--unwatch", metavar="PUBLIC_ADDRESS", help="Disable a watched wallet")
     actions.add_argument("--retry", metavar="PUBLIC_ADDRESS", help="Reset exhausted wallet RPC retries")
     actions.add_argument("--wallet-report", metavar="PUBLIC_ADDRESS", help="Show partial SOL PnL and coverage")
+    actions.add_argument("--candidate-report", metavar="PUBLIC_MINT", help="Show saved GUARD evidence for the latest candidate")
     parser.add_argument("--discover",action="store_true",help="Opt in to bounded public wallet sampling")
     parser.add_argument("--interval",type=int,default=60)
     parser.add_argument("--telegram",action="store_true",help="Enable owner-only Telegram monitoring controls")
+    parser.add_argument("--sample-pools",action="store_true",help="Sample recent PumpSwap creation transactions (bounded extra RPC)")
+    parser.add_argument("--market",action="store_true",help="Record a read-only SOL/USDC market observation")
+    parser.add_argument("--pulse-x",action="store_true",help="Opt in to X API sampling; API quota or fees may apply")
     args = parser.parse_args(argv)
     if args.interval < 10:
         parser.error("interval must be at least 10 seconds")
@@ -104,8 +111,10 @@ def main(argv=None):
         result = {"reset":whale_monitor.reset_retries(args.retry)}
     elif args.wallet_report:
         result = whale_monitor.wallet_report(args.wallet_report)
+    elif args.candidate_report:
+        result = database.candidate_report(args.candidate_report)
     elif args.once:
-        result = run_cycle(args.discover)
+        result = run_cycle(args.discover,args.sample_pools,args.market,args.pulse_x)
     else:
         print("[CORE] Monitoring only: no orders or wallet signatures")
         shutdown, restart_requested = threading.Event(), threading.Event()
@@ -116,7 +125,7 @@ def main(argv=None):
                 if worker is None:
                     print("[BOSS] Telegram requested but credentials not configured")
             while not restart_requested.is_set():
-                print(json.dumps(run_cycle(args.discover), default=str))
+                print(json.dumps(run_cycle(args.discover,args.sample_pools,args.market,args.pulse_x), default=str))
                 restart_requested.wait(args.interval)
         except KeyboardInterrupt:
             print("[CORE] Stopped")
