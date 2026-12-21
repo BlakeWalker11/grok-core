@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import datetime,timezone,timedelta
 import sqlite3
 import time
+from decimal import Decimal as D
 
 import boss
 
@@ -55,6 +56,31 @@ def collect(now=None):
                                  (hour*3600,now)).fetchone()[0]
             if blocked:
                 added+=_enqueue(conn,f"guard-block:{hour}",f"Grok Core: GUARD rejected {blocked} candidate check(s) so far this hour. Unknown evidence remains blocked.",now)
+        if _exists(conn,"paper_runtime") and _exists(conn,"paper_events"):
+            status=conn.execute("SELECT last_error FROM paper_runtime WHERE id=1").fetchone()
+            if status and status[0]:
+                added+=_enqueue(conn,f"paper-error:{hour}","Grok Core: strict paper poll failed. Review logs; no live trading.",now)
+            # Only runtime-ledger events, never standalone replay fixtures.
+            rows=conn.execute("""
+                SELECT e.id,e.event,e.token,e.amount,e.price,e.reason,e.realized_pnl
+                FROM paper_events e
+                LEFT JOIN boss_outbox b ON b.event_key='paper-event:'||e.id
+                WHERE b.event_key IS NULL AND e.event IN
+                   ('PAPER_FILL','PAPER_EXIT','DAILY_KILL','DAILY_GAP_KILL','STAGE_CHANGE','VAULT_RESERVE')
+                ORDER BY e.id LIMIT 25
+            """).fetchall()
+            for ident,event,token,amount,price,reason,pnl in rows:
+                msg="Grok Core · STRICT PAPER ONLY (virtual USD)\n"+event
+                if token:
+                    msg+="\nMint: "+str(token)[:64]
+                if amount is not None:
+                    msg+=f"\nAmount: ${D(amount):.2f}"
+                if price is not None:
+                    msg+=f"\nModeled price: {price}"
+                if pnl is not None:
+                    msg+=f"\nSimulated realized PnL: ${D(pnl):.2f}"
+                msg+="\n"+reason[:250]
+                added+=_enqueue(conn,"paper-event:"+str(ident),msg,now)
         if dt.hour*60+dt.minute>=450:
             prior=(dt.date()-timedelta(days=1)).isoformat()
             lo=int(datetime.fromisoformat(prior).replace(tzinfo=timezone.utc).timestamp())
@@ -65,6 +91,17 @@ def collect(now=None):
                             f"Grok Core monitoring ledger · {prior} UTC\nSnapshots: {snapshots}\n"
                             f"GUARD evaluations: {results[0]} (stored pass flags: {results[1]})\n"
                             "No live orders or real PnL. Wallet qualification remains unverified.",now)
+            if _exists(conn,"paper_observed_days"):
+                day=conn.execute("SELECT quality,realized_pnl FROM paper_observed_days WHERE day_key=?",(prior,)).fetchone()
+                if day:
+                    summary=conn.execute("""
+                        SELECT start_equity,end_equity FROM paper_days WHERE day_key=?
+                    """,(prior,)).fetchone()
+                    detail=(f"\nObserved opening equity: ${D(summary[0]):.2f}\nObserved closing equity: ${D(summary[1]):.2f}"
+                            if summary else "\nNo reliable day-boundary portfolio valuation")
+                    added+=_enqueue(conn,"paper-ledger:"+prior,
+                        f"Grok Core strict paper · {prior} UTC\nCoverage: {day[0]}\nSimulated realized PnL: ${D(day[1]):.2f}"+detail+
+                        "\nVirtual money only. No real transfers.",now)
     return added
 
 

@@ -71,3 +71,18 @@ the service environment are not loaded by this standalone command, so its
 configuration indicators can be absent even when systemd is configured.
 The service's Telegram heartbeat and database counts still describe the
 service's recorded state.
+
+## Enable strict virtual paper trading
+
+To enable the strict runtime on the installed service, add the nonsecret
+line `GROK_CORE_PAPER=1` to the protected `/etc/grok-core.env` and restart
+the service. Alternatively, locally run `python main.py --paper --telegram`.
+Do not provision or fund a wallet. Check `/paper` in the owner-only bot,
+the private dashboard or `python main.py --paper-report` (with the
+same database path) to see the virtual ledger. The original strategy has
+missing verification providers; this release will record blocked decisions,
+not bypass checks or initiate simulated entries based on uncertified data.
+The $100 virtual balance, 100 bps modeled fee and 50 bps modeled adverse
+price movement are fixed example simulation assumptions. `/kill` and
+`/restart` persist the simulated entry veto. No real transfer or order
+is possible. Use only one monitoring service process against a database.

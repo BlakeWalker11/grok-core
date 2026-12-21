@@ -13,6 +13,10 @@ def set_veto(enabled,reason):
         conn.execute("""
             UPDATE boss_state SET veto=?,reason=?,updated_at=CURRENT_TIMESTAMP WHERE id=1
         """,(int(bool(enabled)),reason))
+        if enabled:
+            import time
+            from paper_runtime import stop_in_transaction
+            stop_in_transaction(conn,int(time.time()),reason)
 
 def _initialize(conn):
     conn.execute("""

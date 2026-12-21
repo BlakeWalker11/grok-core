@@ -2,6 +2,8 @@
 import argparse
 import json
 import threading
+import os
+import paper_runtime
 from contextlib import closing
 import sqlite3
 
@@ -74,7 +76,7 @@ def status():
         candidates=dict(conn.execute("SELECT state,COUNT(*) FROM core_candidates GROUP BY state"))
     return {"mode":"MONITOR_ONLY","live_trading":False,"stages":stages,
             "token_snapshots":snapshots,"guard_results":guard_count,"candidates":candidates,
-            "whale":whale_monitor.status(),"boss":boss.main(),"market":market_context.status()}
+            "whale":whale_monitor.status(),"boss":boss.main(),"market":market_context.status(),"paper":paper_runtime.report()}
 
 
 def main(argv=None):
@@ -83,6 +85,7 @@ def main(argv=None):
     actions.add_argument("--once", action="store_true", help="Run one cycle and exit")
     actions.add_argument("--kill",action="store_true",help="Persist local execution veto")
     actions.add_argument("--readiness", action="store_true", help="Read-only monitoring readiness and live blockers")
+    actions.add_argument("--paper-report",action="store_true",help="Read strict virtual performance without contacting markets")
     actions.add_argument("--status", action="store_true", help="Show database status without RPC")
     actions.add_argument("--watch", metavar="PUBLIC_ADDRESS", help="Add an unverified watchlist wallet")
     actions.add_argument("--unwatch", metavar="PUBLIC_ADDRESS", help="Disable a watched wallet")
@@ -94,6 +97,7 @@ def main(argv=None):
     parser.add_argument("--telegram",action="store_true",help="Enable owner-only Telegram monitoring controls")
     parser.add_argument("--sample-pools",action="store_true",help="Sample recent PumpSwap creation transactions (bounded extra RPC)")
     parser.add_argument("--owner-scan",action="store_true",help="Opt in to one bounded classic SPL account scan per cycle")
+    parser.add_argument("--paper",action="store_true",help="Opt in to automated strict paper monitoring (virtual USD only)")
     parser.add_argument("--market",action="store_true",help="Record a read-only SOL/USDC market observation")
     parser.add_argument("--pulse-x",action="store_true",help="Opt in to X API sampling; API quota or fees may apply")
     args = parser.parse_args(argv)
@@ -103,6 +107,10 @@ def main(argv=None):
         import readiness
         print(json.dumps(readiness.snapshot(),indent=2))
         return
+    if args.paper_report:
+        print(json.dumps(paper_runtime.report(),indent=2))
+        return
+    paper_enabled=args.paper or os.getenv("GROK_CORE_PAPER")=="1"
     initialize()
     if args.kill:
         boss.set_veto(True,"Operator kill")
@@ -121,11 +129,17 @@ def main(argv=None):
         result = database.candidate_report(args.candidate_report)
     elif args.once:
         result = run_cycle(args.discover,args.sample_pools,args.market,args.pulse_x,args.owner_scan)
+        if paper_enabled:
+            result["PAPER"]=paper_runtime.tick()
     else:
         print("[CORE] Monitoring only: no orders or wallet signatures")
         shutdown, restart_requested = threading.Event(), threading.Event()
         worker = None
+        paper_worker=None
         try:
+            if paper_enabled:
+                paper_worker=paper_runtime.start(shutdown)
+                print("[PAPER] Strict virtual ledger enabled; no real trading")
             if args.telegram:
                 worker=telegram_control.start(shutdown,restart_requested)
                 if worker is None:
@@ -137,6 +151,8 @@ def main(argv=None):
             print("[CORE] Stopped")
         finally:
             shutdown.set()
+            if paper_worker:
+                paper_worker.join(timeout=25)
             if worker:
                 worker.join(timeout=1)
                 boss.channel_status("telegram","STOPPED")

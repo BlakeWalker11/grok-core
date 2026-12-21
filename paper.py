@@ -1,4 +1,4 @@
-"""Offline paper simulator; no RPC, wallet, keys, orders or transfers.
+"""Paper ledger and simulation engine; no RPC, wallet, keys, orders or transfers.
 
 The caller supplies hypothetical quotes, explicitly simulated policy evidence,
 and timestamps. This is a reproducible test harness, not a live trading adapter.
@@ -49,7 +49,8 @@ def initialize():
                 "vault_reserved": "TEXT NOT NULL DEFAULT '0'",
                 "last_equity": "TEXT",
             },
-            "paper_positions": {"cost_per_unit": "TEXT"},
+            "paper_positions": {"cost_per_unit": "TEXT", "pair_address":"TEXT"},
+            "paper_events": {"position_id":"INTEGER", "quantity":"TEXT", "fee":"TEXT", "realized_pnl":"TEXT"},
         }
         for table, cols in changes.items():
             present={r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
@@ -65,10 +66,13 @@ def initialize():
             )
         """)
 
-def _event(conn,event,reason,now,token=None,amount=None,price=None):
-    conn.execute("INSERT INTO paper_events(event,token,amount,price,reason,at) VALUES(?,?,?,?,?,?)",
+def _event(conn,event,reason,now,token=None,amount=None,price=None,*,position_id=None,quantity=None,fee=None,realized_pnl=None):
+    conn.execute("""INSERT INTO paper_events(event,token,amount,price,reason,at,position_id,quantity,fee,realized_pnl)
+                    VALUES(?,?,?,?,?,?,?,?,?,?)""",
                  (event,token,None if amount is None else str(amount),
-                  None if price is None else str(price),reason,now))
+                  None if price is None else str(price),reason,now,position_id,
+                  None if quantity is None else str(quantity),
+                  None if fee is None else str(fee),None if realized_pnl is None else str(realized_pnl)))
 
 def seed(balance, fee_bps=0, trailing_pct=None):
     balance=D(str(balance))
@@ -164,55 +168,62 @@ def _enforce_daily_limit(conn,marks,now):
     return bool(a["killed"])
 
 def enter(token,*,reference_price,fill_price,delay_seconds,liquidity,marks,now,policy):
-    """Only accepts a simulation; entry and stop are committed atomically."""
+    """Offline fixture entry. Runtime uses the same ledger inside its transaction."""
     initialize()
-    reference,fill=_number(reference_price),_number(fill_price)
     with closing(connect()) as conn,conn:
         conn.execute("BEGIN IMMEDIATE")
-        _clock(conn,now)
-        a=_account(conn)
-        if _enforce_daily_limit(conn,marks,now):
-            _apply_marks(conn,marks,now,"STAND_DOWN")
-        a=_account(conn)
-        actual=dict(policy)
-        actual["killed"]=bool(a["killed"]) or bool(actual.get("killed"))
-        actual["paused"]=a["paused_until"]>now or bool(actual.get("paused"))
-        verdict=evaluate_entry(**actual)
-        reason=None
-        equity=_equity(conn,marks)
-        if not verdict.allowed:
-            reason=verdict.reason
-        elif equity is None:
-            reason="Unknown mark for open position"
-        elif not 0<=delay_seconds<=risk.ORDER_TIMEOUT_SECONDS:
-            reason="Simulated fill timed out"
-        elif abs(fill-reference)/reference>risk.MAX_SLIPPAGE:
-            reason="Simulated slippage exceeded"
-        elif any(p["token"]==token for p in _open(conn)):
-            reason="Existing position; no adding"
-        else:
-            stage=_update_stage(conn,equity,now)
-            size=stages.max_position(stage,equity,D(a["cash"]),liquidity,len(_open(conn)),policy["mode"])
-            if size<=0:
-                reason="Stage or capacity limit"
-        if reason:
-            _event(conn,"SKIP",reason,now,token)
-            return False
-        fee_rate=_fee_rate(a)
-        notional=size/(1+fee_rate)
-        qty=notional/fill
-        cost_per_unit=size/qty
-        stop=fill*(1-risk.STOP_LOSS)
-        conn.execute("""
-            INSERT INTO paper_positions(token,entry,original_qty,remaining_qty,stop,high,opened_at,cost_per_unit)
-            VALUES(?,?,?,?,?,?,?,?)
-        """,(token,str(fill),str(qty),str(qty),str(stop),str(fill),now,str(cost_per_unit)))
-        conn.execute("UPDATE paper_accounts SET cash=? WHERE id=1",(str(D(a["cash"])-size),))
-        _event(conn,"PAPER_FILL",verdict.reason,now,token,size,fill)
-        current_marks={**marks,token:fill}
-        if _enforce_daily_limit(conn,current_marks,now):
-            _apply_marks(conn,current_marks,now,"STAND_DOWN")
-        return True
+        return enter_in_transaction(conn,token,reference_price=reference_price,fill_price=fill_price,
+            delay_seconds=delay_seconds,liquidity=liquidity,marks=marks,now=now,policy=policy)
+
+def enter_in_transaction(conn,token,*,reference_price,fill_price,delay_seconds,liquidity,
+                         marks,now,policy,pair_address=None,exit_mark=None):
+    """Shared simulation engine; caller holds an immediate SQLite transaction."""
+    reference,fill=_number(reference_price),_number(fill_price)
+    _clock(conn,now)
+    a=_account(conn)
+    if _enforce_daily_limit(conn,marks,now):
+        _apply_marks(conn,marks,now,"STAND_DOWN")
+    a=_account(conn)
+    actual=dict(policy)
+    actual["killed"]=bool(a["killed"]) or bool(actual.get("killed"))
+    actual["paused"]=a["paused_until"]>now or bool(actual.get("paused"))
+    verdict=evaluate_entry(**actual)
+    reason=None
+    equity=_equity(conn,marks)
+    if not verdict.allowed:
+        reason=verdict.reason
+    elif equity is None:
+        reason="Unknown mark for open position"
+    elif not 0<=delay_seconds<=risk.ORDER_TIMEOUT_SECONDS:
+        reason="Simulated fill timed out"
+    elif abs(fill-reference)/reference>risk.MAX_SLIPPAGE:
+        reason="Simulated slippage exceeded"
+    elif any(p["token"]==token for p in _open(conn)):
+        reason="Existing position; no adding"
+    else:
+        stage=_update_stage(conn,equity,now)
+        size=stages.max_position(stage,equity,D(a["cash"]),liquidity,len(_open(conn)),policy["mode"])
+        if size<=0:
+            reason="Stage or capacity limit"
+    if reason:
+        _event(conn,"SKIP",reason,now,token)
+        return False
+    fee_rate=_fee_rate(a)
+    notional=size/(1+fee_rate)
+    qty=notional/fill
+    cost_per_unit=size/qty
+    stop=fill*(1-risk.STOP_LOSS)
+    position=conn.execute("""
+        INSERT INTO paper_positions(token,entry,original_qty,remaining_qty,stop,high,opened_at,cost_per_unit,pair_address)
+        VALUES(?,?,?,?,?,?,?,?,?)
+    """,(token,str(fill),str(qty),str(qty),str(stop),str(fill),now,str(cost_per_unit),pair_address))
+    conn.execute("UPDATE paper_accounts SET cash=? WHERE id=1",(str(D(a["cash"])-size),))
+    _event(conn,"PAPER_FILL",verdict.reason,now,token,size,fill,position_id=position.lastrowid,
+           quantity=qty,fee=size-notional)
+    current_marks={**marks,token:fill if exit_mark is None else _number(exit_mark)}
+    if _enforce_daily_limit(conn,current_marks,now):
+        _apply_marks(conn,current_marks,now,"STAND_DOWN")
+    return True
 
 def _sell(conn,pos,qty,price,now,reason):
     a=_account(conn)
@@ -237,7 +248,8 @@ def _sell(conn,pos,qty,price,now,reason):
     conn.execute("""
         UPDATE paper_accounts SET cash=?,realized_today=?,loss_streak=?,paused_until=?,killed=? WHERE id=1
     """,(str(D(a["cash"])+proceeds),str(daily),loss_streak,pause,int(killed)))
-    _event(conn,"PAPER_EXIT",reason,now,pos["token"],proceeds,price)
+    _event(conn,"PAPER_EXIT",reason,now,pos["token"],proceeds,price,
+           position_id=pos["id"],quantity=qty,fee=qty*price-proceeds,realized_pnl=pnl)
     if remaining==0 and realized<0:
         _event(conn,"PAPER_LOSS","Closed simulated position",now,pos["token"],-realized)
 
@@ -334,33 +346,35 @@ def close_day(marks,now,mode="ARMED"):
         return True
 
 def reserve_vault(now,marks):
-    """At or after 07:00 UTC, record a simulated reserve for a closed prior day.
-    No outgoing transfer. Missing cash or marks leave the allocation pending.
-    """
+    """Reserve simulated prior-day profit, never transfer funds."""
     initialize()
     with closing(connect()) as conn,conn:
         conn.execute("BEGIN IMMEDIATE")
-        _clock(conn,now)
-        if now%86400<7*3600:
-            return D(0)
-        due=conn.execute("SELECT * FROM paper_days WHERE vault_reserved_at IS NULL AND ended_at<=? ORDER BY day_key",(now-7*3600,)).fetchall()
-        reserved=D(0)
-        for r in due:
-            a=_account(conn)
-            amount=D(r["vault_due"])
-            if (D(a["cash"])<amount or (amount>0 and D(a["daily_start"])<=amount)
-                    or _equity(conn,marks) is None):
-                break
-            conn.execute("UPDATE paper_accounts SET cash=?,vault_reserved=?,daily_start=?,last_equity=? WHERE id=1",
-                         (str(D(a["cash"])-amount),str(D(a["vault_reserved"])+amount),
-                          str(D(a["daily_start"])-amount),str(_equity(conn,marks)-amount)))
-            conn.execute("UPDATE paper_days SET vault_reserved_at=? WHERE day_key=?",(now,r["day_key"]))
-            _event(conn,"VAULT_RESERVE","Simulated allocation only: "+r["day_key"],now,amount=amount)
-            reserved+=amount
-        _enforce_daily_limit(conn,marks,now)
-        if _account(conn)["killed"]:
-            _apply_marks(conn,marks,now,"STAND_DOWN")
-        return reserved
+        return reserve_in_transaction(conn,now,marks)
+
+def reserve_in_transaction(conn,now,marks):
+    """Apply scheduled virtual allocation within the caller's transaction."""
+    _clock(conn,now)
+    if now%86400<7*3600:
+        return D(0)
+    due=conn.execute("SELECT * FROM paper_days WHERE vault_reserved_at IS NULL AND ended_at<=? ORDER BY day_key",(now-7*3600,)).fetchall()
+    reserved=D(0)
+    for r in due:
+        a=_account(conn)
+        amount=D(r["vault_due"])
+        if (D(a["cash"])<amount or (amount>0 and D(a["daily_start"])<=amount)
+                or _equity(conn,marks) is None):
+            break
+        conn.execute("UPDATE paper_accounts SET cash=?,vault_reserved=?,daily_start=?,last_equity=? WHERE id=1",
+                     (str(D(a["cash"])-amount),str(D(a["vault_reserved"])+amount),
+                      str(D(a["daily_start"])-amount),str(_equity(conn,marks)-amount)))
+        conn.execute("UPDATE paper_days SET vault_reserved_at=? WHERE day_key=?",(now,r["day_key"]))
+        _event(conn,"VAULT_RESERVE","Simulated allocation only: "+r["day_key"],now,amount=amount)
+        reserved+=amount
+    _enforce_daily_limit(conn,marks,now)
+    if _account(conn)["killed"]:
+        _apply_marks(conn,marks,now,"STAND_DOWN")
+    return reserved
 
 def report(marks=None):
     """Read-only account report. Equity is unknown if supplied marks are incomplete."""

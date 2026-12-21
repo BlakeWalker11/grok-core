@@ -5,6 +5,7 @@ Telegram Bot API: https://core.telegram.org/bots/api
 """
 from contextlib import closing
 from dataclasses import dataclass, field
+from decimal import Decimal as D
 import json
 import os
 from pathlib import Path
@@ -102,12 +103,12 @@ def authorized_action(update, owner_id):
             or message.get("sender_chat") is not None or message.get("forward_origin") is not None):
         return None
     command=message.get("text")
-    if command not in ("/kill","restart","/restart","/status"):
+    if command not in ("/kill","restart","/restart","/status","/paper"):
         return None
     timestamp=message.get("date")
     if type(timestamp) is not int or not 0<=int(time.time())-timestamp<=300:
         return None
-    return "kill" if command=="/kill" else "status" if command=="/status" else "restart"
+    return {"/kill":"kill","/status":"status","/paper":"paper"}.get(command,"restart")
 
 
 def apply_update(update, owner_id):
@@ -129,13 +130,24 @@ def apply_update(update, owner_id):
         if action in ("kill","restart"):
             conn.execute("UPDATE boss_state SET veto=1,reason=?,updated_at=CURRENT_TIMESTAMP WHERE id=1",
                          ("Telegram owner kill" if action=="kill" else "Telegram owner restart; veto retained",))
-            reply=("Execution veto enabled. No live positions exist in this monitoring-only build."
+            from paper_runtime import stop_in_transaction
+            stop_in_transaction(conn,now,"Telegram "+action)
+            reply=("Execution veto enabled. Paper entries stopped; open virtual positions exit on current observations. No live positions exist."
                    if action=="kill" else
                    "Monitoring restart requested. Execution veto remains enabled. "
                    "A running service supervisor can restart the process after the current cycle.")
-        elif action=="status":
+        elif action in ("status","paper"):
             veto=conn.execute("SELECT veto FROM boss_state WHERE id=1").fetchone()[0]
-            reply=f"Grok Core: monitoring only. Execution veto: {'ON' if veto else 'OFF'}. Live trading disabled."
+            from paper_runtime import report
+            p=report(conn,now)
+            reply=f"Grok Core: no real trades. Execution veto: {'ON' if veto else 'OFF'}.\nStrict paper: {p['status']}."
+            if p["status"]!="NOT_ENABLED":
+                pnl=p["net_simulated_pnl"]
+                equity=p["marked_total_equity"]
+                reply+=f"\nVirtual cash: ${D(p['cash']):.2f}\nMarked equity: "+(f"${D(equity):.2f}" if equity is not None else "Unknown/stale")
+                reply+="\nNet simulated PnL: "+(f"${D(pnl):.2f}" if pnl is not None else "Unknown/stale")
+                reply+=f"\nOpen positions: {len(p['open_positions'])} · Completed: {p['completed_positions']}\nBlocked/skipped decisions: {p['decisions'].get('BLOCKED',0)+p['decisions'].get('SKIPPED',0)}"
+                reply+="\nUnverified original strategy checks remain blocked."
         if action:
             conn.execute("INSERT INTO telegram_commands(update_id,action) VALUES(?,?)",(uid,action))
         conn.execute("UPDATE telegram_cursor SET next_offset=?,last_update_at=? WHERE id=1",(uid+1,now))

@@ -49,4 +49,4 @@ def main():
                 ON CONFLICT(snapshot_id) DO UPDATE SET blockers=excluded.blockers,checked_at=CURRENT_TIMESTAMP
             """,(snapshot,json.dumps(reasons)))
     return {"mode":"MONITOR_ONLY","assessed":len(rows),"allowed":0,
-            "reason":"No live transaction submission; paper engine is offline only"}
+            "reason":"No live transaction submission; strict paper runtime is opt-in"}

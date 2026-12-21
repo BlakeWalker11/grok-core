@@ -1,7 +1,8 @@
 # Grok Core
 
-Python / SQLite Solana market research service. **Monitoring only. No live
-orders, signatures, transfers, or wallet-secret handling are implemented.**
+Python / SQLite Solana market research service with optional strict paper
+runtime. **No live orders, signatures, transfers, or wallet-secret handling
+are implemented.**
 
 ## Run locally
 
@@ -77,6 +78,75 @@ cannot be enabled by changing the veto.
   score stays unknown because holder growth, spam detection and normalization
   remain incomplete. No raw posts or author identities are saved.
 
+## Strict paper trading (real market observations, virtual money)
+
+The separate runtime is opt-in. Start it locally with:
+
+```text
+python main.py --paper --telegram
+python main.py --paper-report
+python dashboard.py
+```
+
+The first command runs SCOUT/GUARD and the other research modules, with a
+separate bounded paper polling worker. The second is a read-only report
+command; the third starts the private local dashboard, not another bot.
+For a deployed service, set `GROK_CORE_PAPER=1` in the protected
+`/etc/grok-core.env` and restart the service. Without this flag the default
+remains monitoring. The runtime polls every 20 seconds plus processing time.
+It initializes one $100 virtual account and resumes it across restarts; it
+will not adopt a standalone hypothetical replay ledger.
+
+**Strict means strict:** GUARD must have complete, fresh, matching evidence,
+and the original conviction inputs and SKEPTIC evidence must be verified.
+At present, some hard GUARD checks, WHALE qualification, score normalization
+and SKEPTIC evidence have no validated provider. As a result **the current
+real-market runtime records blocked decisions and will not generate paper
+entries**. The existing deterministic replay can demonstrate synthetic
+fills, but cannot be used to claim the original strategy is profitable.
+No experimental benchmark or relaxed policy is enabled.
+
+The runtime matches the exact saved Solana PumpSwap pool and mint when
+requesting USD price and depth from the DEX Screener token-pair endpoint
+([API documentation](https://docs.dexscreener.com/api/reference)). It
+never substitutes another pool or makes a synthetic quote for missing data.
+Receipt time only establishes local observation freshness, not the actual
+market update time. In tests, the virtual fill model charges illustrative
+100 bps (1%) per fill and applies a fixed adverse 50 bps (0.5%) price
+adjustment per side. These are deliberately labeled **model assumptions,
+not actual executable quotes or actual fees**. A slow observation-to-decision
+window (>3 seconds) blocks an entry. Unseen intrainterval price moves,
+provider delay, market impact, order failures, dynamic fees, rent, and real
+sellability are not modeled. No strategy trailing distance was specified;
+trail remains unset. The existing staged position limits, stop, profit
+tiers, loss cooldown and virtual reserve are preserved.
+
+Each processed candidate gets one durable verdict per snapshot: blocked,
+skipped, or filled (when all gates can actually pass). Actual simulated
+positions remain tied to their entry pool; a missing mark makes total
+equity unknown, not artificially flat. Stop/kill liquidations use the
+next available observation. Days use a UTC observation window within
+60 seconds of midnight; missing coverage is logged as a gap, cannot
+promote the stage, and kills a portfolio with open positions. Unknown
+day-history can cause market stand-down. Equity and max observed drawdown
+include the simulated reserve; unpriced gaps can hide losses and are
+never interpolated. Win rate is based on completed positions, not partial
+exits. Actual fee/return performance is unknown.
+
+The existing private dashboard adds virtual cash, net and realized
+simulated PnL, observed drawdown, completed positions, recorded fees,
+rejection reasons and recent simulated ledger events. Owner-only `/paper`
+or `/status` returns a summary in Telegram; `/kill` freezes virtual entries
+persistently and liquidates at later available observations. `/restart`
+also retains the paper veto. It cannot re-arm a killed account. Paper
+fills, exits, risk kills, stage changes and simulated reserve events
+are queued as virtual-only Telegram alerts. Daily reports distinguish
+observed closes from gaps. Real trades remain impossible.
+
+The offline tests exercise actual synthetic fill and exit paths using
+injected fixtures only. The live market and Telegram connections and
+Ubuntu server have not been tested end-to-end.
+
 ## Isolated hypothetical replay
 
 ```text
@@ -120,16 +190,16 @@ against Telegram; tests use mocked results.
 | WHALE | Validated single direct PumpSwap trades, resumable backward and forward scans, bounded retries, queue and observation counts. Partial SOL FIFO estimates plus explicit coverage blockers, verified network-fee metadata and queue/trade reconciliation. Need wallet-wide complete history/cost basis, USD conversion, other venues and rug-link evidence to qualify or rank wallets. |
 | PULSE | Optional X exact-mint mention sampling, filtered and recorded as evidence; score unknown until normalization and other attention evidence are defined. |
 | SKEPTIC | Five evidence-based objection categories; unknown evidence blocks candidates. |
-| SNIPER | Persisted explicit research verdicts; disabled live execution; pure entry policy and isolated deterministic offline replay. |
-| BANKER | Offline simulation of tier exits, stop-to-entry, optional explicitly supplied trail/fees, daily loss, UTC rollover, stage ladder, simulated vault reserve and kill. Actual execution unavailable. |
+| SNIPER | Persisted explicit research verdicts; disabled live execution; pure entry policy, strict opt-in automated paper polling (blocked until evidence complete), and isolated deterministic offline replay. |
+| BANKER | Offline simulation of tier exits, stop-to-entry, optional explicitly supplied trail/fees, daily loss, UTC rollover, stage ladder, simulated vault reserve and kill. Same simulation engine used by strict paper runtime. Actual execution unavailable. |
 | BOSS | Local persistent veto; optional owner-only Telegram polling, kill/status/restart and replay protection. Ubuntu systemd configuration provided. Durable throttled monitoring alerts and daily monitoring summary. Actual Telegram and server deployment not tested/configured; real trade event notifications unavailable. |
 
 The policy constants in `risk.py` and `stages.py` preserve the original
 score weights, 0.78 cutoff, stage ceilings, stop, slippage and loss limits.
 Unspecified input normalization and trailing distance are intentionally not
 invented. The paper harness accepts only supplied hypothetical prices and
-policy evidence, has no wallet or RPC access, and uses only hypothetical fee and delay inputs. It does not model executable liquidity or actual trade fills. It does not operate
-automatically on market observations. The 82 offline tests cover selected invariants, read-only dashboard, owner aggregation and isolated replay. They are not live network tests or the original complete go-live break-test checklist.
+policy evidence, has no wallet or RPC access, and uses only hypothetical fee and delay inputs. It does not model executable liquidity or actual trade fills. The replay harness itself does not operate
+automatically on market observations; the separate strict paper runtime does. The 102 offline tests cover selected invariants, read-only dashboard, owner aggregation and isolated replay. They are not live network tests or the original complete go-live break-test checklist.
 
 Do not fund a wallet or use this repository for live trading. The original
 blueprint requires additional data providers, deployment, verified exchange

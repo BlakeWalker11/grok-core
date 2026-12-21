@@ -29,6 +29,8 @@ def snapshot():
        "live_blockers":["Unverified hard GUARD checks","Wallet-wide PnL and rug-link evidence incomplete",
                         "Uncalibrated conviction inputs","No live order or funds adapter",
                         "No verified production deployment or end-to-end live break tests"]}
+    import paper_runtime
+    r["paper"]=paper_runtime.report()
     if not database.DB_NAME.is_file():
         return r
     try:
