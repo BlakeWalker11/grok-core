@@ -1,5 +1,6 @@
 from database import save_token
 import json
+import math
 from urllib.request import urlopen, Request
 
 BASE_URL = "https://api.dexscreener.com"
@@ -21,6 +22,20 @@ def discover_tokens():
         if token.get("chainId") == "solana"
         and token.get("tokenAddress")
     ))
+
+def flow_ratio(pair):
+    """USD volume in the last 5m / mean 5m volume in the last hour.
+    A missing or zero denominator is unknown, never a fabricated infinite spike.
+    Liquidity-add detection needs actual reserve-change evidence; USD fluctuation is not proof.
+    """
+    volume = pair.get("volume") or {}
+    try:
+        recent, hour = float(volume["m5"]), float(volume["h1"])
+    except (KeyError,TypeError,ValueError):
+        return None
+    if not math.isfinite(recent) or not math.isfinite(hour) or not 0<=recent<=hour or hour<=0:
+        return None
+    return 12*recent/hour
 
 def main():
     print("[SCOUT] Scanning Solana tokens...")
@@ -54,14 +69,10 @@ def main():
         volume = (pair.get("volume") or {}).get("h24")
         market_cap = pair.get("marketCap")
         trades = (pair.get("txns") or {}).get("m5") or {}
-        if liquidity is None or liquidity < 10000:
+        ratio=flow_ratio(pair)
+        if ratio is None or ratio<3:
             continue
-
-        if market_cap is None or market_cap < 20000:
-            continue
-
-        if (trades.get("buys") or 0) < 5:
-            continue
+        pair["_flow_ratio"]=ratio
 
         if not pair.get("priceUsd"):
             continue

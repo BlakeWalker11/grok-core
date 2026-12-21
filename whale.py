@@ -151,7 +151,7 @@ def get_swap_programs(transaction):
         if program in SWAP_PROGRAMS
     ]
 def has_pumpswap_buy(transaction):
-    import base58
+    import solana_codec as base58
     import hashlib
 
     program_id = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
@@ -187,7 +187,7 @@ def has_pumpswap_buy(transaction):
 
     return False
 def detect_pumpswap_candidates(transaction, wallet_address):
-    import base58
+    import solana_codec as base58
     import hashlib
 
     meta = transaction.get("meta") or {}
@@ -421,7 +421,7 @@ def classify_pumpswap_trade(base_mint, quote_mint, instruction_name):
 
     return None
 def get_pumpswap_trades(transaction, wallet_address):
-    import base58
+    import solana_codec as base58
     import hashlib
 
     meta = transaction.get("meta") or {}
@@ -644,7 +644,7 @@ def validate_trade_amounts(transaction, trade):
 
     return False
 def get_isolated_swap_instructions(transaction, wallet_address):
-    import base58
+    import solana_codec as base58
 
     program_id = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
     event_authority = "GS4CU59F31iL7aR2Q8zVS8DRrcRnXX1yjQ66TqNVQnaR"
@@ -896,15 +896,18 @@ def apply_sol_trade(lots, trade):
     return None
 def load_wallet_trades(wallet_address):
     initialize_trade_history()
+    initialize_transaction_queue()
 
     with closing(sqlite3.connect(DB_NAME)) as conn:
         conn.row_factory = sqlite3.Row
 
         rows = conn.execute("""
-            SELECT *
-            FROM whale_trades
-            WHERE wallet_address = ?
-            ORDER BY traded_at ASC, id ASC
+            SELECT t.*
+            FROM whale_trades t
+            LEFT JOIN whale_transaction_queue q
+              ON q.wallet_address = t.wallet_address AND q.signature = t.signature
+            WHERE t.wallet_address = ?
+            ORDER BY julianday(t.traded_at), q.slot, q.transaction_index, t.id
         """, (wallet_address,)).fetchall()
 
         return [dict(row) for row in rows]
@@ -1165,6 +1168,12 @@ def initialize_transaction_queue():
             )
         """)
 
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(whale_transaction_queue)")}
+        if "last_attempt_at" not in columns:
+            conn.execute("ALTER TABLE whale_transaction_queue ADD COLUMN last_attempt_at INTEGER")
+        if "transaction_index" not in columns:
+            conn.execute("ALTER TABLE whale_transaction_queue ADD COLUMN transaction_index INTEGER")
+
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_whale_queue_status
             ON whale_transaction_queue (
@@ -1186,16 +1195,18 @@ def enqueue_wallet_signatures(wallet_address, signatures):
                     signature,
                     slot,
                     block_time,
+                    transaction_index,
                     status
                 )
-                VALUES (?, ?, ?, ?, 'PENDING')
+                VALUES (?, ?, ?, ?, ?, 'PENDING')
                 ON CONFLICT(wallet_address, signature)
                 DO NOTHING
             """, (
                 wallet_address,
                 entry["signature"],
                 entry["slot"],
-                entry.get("blockTime")
+                entry.get("blockTime"),
+                entry.get("transactionIndex")
             ))
 
             added += cursor.rowcount
@@ -1269,16 +1280,18 @@ def save_wallet_signature_page(wallet_address, page, expected_cursor):
                     wallet_address,
                     signature,
                     slot,
-                    block_time
+                    block_time,
+                    transaction_index
                 )
-                VALUES (?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(wallet_address, signature)
                 DO NOTHING
             """, (
                 wallet_address,
                 entry["signature"],
                 entry["slot"],
-                entry.get("blockTime")
+                entry.get("blockTime"),
+                entry.get("transactionIndex")
             ))
 
             added += cursor.rowcount
@@ -1425,6 +1438,7 @@ def update_transaction_status(
             UPDATE whale_transaction_queue
             SET status = ?,
                 attempts = attempts + 1,
+                last_attempt_at = unixepoch('now'),
                 last_error = ?,
                 processed_at = CASE
                     WHEN ? = 'PENDING' THEN NULL
@@ -1548,7 +1562,7 @@ def store_queued_trade(transaction, queue_entry, trade):
         if row[1] != transaction["slot"]:
             return False
 
-        conn.execute("""
+        inserted = conn.execute("""
             INSERT INTO whale_trades (
                 wallet_address,
                 token_address,
@@ -1583,104 +1597,24 @@ def store_queued_trade(transaction, queue_entry, trade):
             traded_at
         ))
 
-        conn.execute("""
-            UPDATE whale_transaction_queue
-            SET status = 'SAVED',
-                attempts = attempts + 1,
-                last_error = NULL,
-                processed_at = CURRENT_TIMESTAMP
-            WHERE wallet_address = ?
-              AND signature = ?
-        """, (wallet, signature))
-
-        return True
-def store_queued_trade(transaction, queue_entry, trade):
-    from datetime import datetime, timezone
-
-    wallet = queue_entry["wallet_address"]
-    signature = queue_entry["signature"]
-
-    if not verify_transaction_identity(transaction, queue_entry):
-        return False
-
-    if trade is None or trade["wallet"] != wallet:
-        return False
-
-    if trade != extract_trade_amounts(transaction, wallet):
-        return False
-
-    if not validate_isolated_trade(transaction, trade):
-        return False
-
-    block_time = transaction.get("blockTime")
-
-    if block_time is None:
-        return False
-
-    traded_at = datetime.fromtimestamp(
-        block_time, timezone.utc
-    ).isoformat()
-
-    fee = get_wallet_network_fee(transaction, wallet)
-
-    initialize_trade_history()
-    initialize_transaction_queue()
-
-    with closing(sqlite3.connect(DB_NAME)) as conn, conn:
-        conn.execute("BEGIN IMMEDIATE")
-
-        row = conn.execute("""
-            SELECT status, slot
-            FROM whale_transaction_queue
-            WHERE wallet_address = ?
-              AND signature = ?
-        """, (wallet, signature)).fetchone()
-
-        if row is None or row[0] != "PENDING":
-            return False
-
-        if row[1] != transaction["slot"]:
-            return False
-
-        conn.execute("""
-            INSERT INTO whale_trades (
-                wallet_address,
-                token_address,
-                signature,
-                side,
-                token_amount_raw,
-                token_decimals,
-                quote_mint,
-                quote_amount_raw,
-                quote_decimals,
-                fee_lamports,
-                traded_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(
-                wallet_address,
-                token_address,
-                signature,
-                side
-            ) DO NOTHING
-        """, (
-            wallet,
-            trade["token_mint"],
-            signature,
-            trade["side"],
-            str(trade["token_amount_raw"]),
-            trade["token_decimals"],
-            trade["payment_mint"],
-            str(trade["quote_amount_raw"]),
-            trade["quote_decimals"],
-            fee,
-            traded_at
-        ))
+        if inserted.rowcount != 1:
+            existing = conn.execute("""
+                SELECT token_amount_raw,token_decimals,quote_mint,quote_amount_raw,
+                       quote_decimals,fee_lamports,traded_at
+                FROM whale_trades WHERE wallet_address=? AND token_address=?
+                  AND signature=? AND side=?
+            """,(wallet,trade["token_mint"],signature,trade["side"])).fetchone()
+            expected = (str(trade["token_amount_raw"]),trade["token_decimals"],
+                        trade["payment_mint"],str(trade["quote_amount_raw"]),
+                        trade["quote_decimals"],fee,traded_at)
+            if existing != expected:
+                return False
 
         conn.execute("""
             UPDATE whale_transaction_queue
             SET status = 'SAVED',
                 attempts = attempts + 1,
+                last_attempt_at = unixepoch('now'),
                 last_error = NULL,
                 processed_at = CURRENT_TIMESTAMP
             WHERE wallet_address = ?
@@ -1704,13 +1638,9 @@ def process_queued_transaction(queue_entry):
         return "RETRY"
 
     if transaction is None:
-        update_transaction_status(
-            wallet,
-            signature,
-            "MISSING",
-            "Transaction unavailable"
-        )
-        return "MISSING"
+        # An RPC null response can be temporary. Keep it eligible for a bounded retry.
+        update_transaction_status(wallet, signature, "PENDING", "Transaction unavailable")
+        return "RETRY"
 
     if not verify_transaction_identity(
         transaction,
@@ -1724,10 +1654,10 @@ def process_queued_transaction(queue_entry):
         )
         return "RETRY"
 
-    status, trade = classify_wallet_transaction(
-        transaction,
-        wallet
-    )
+    try:
+        status, trade = classify_wallet_transaction(transaction, wallet)
+    except (KeyError, TypeError, ValueError, IndexError, OverflowError):
+        status, trade = "UNSUPPORTED", None
     if status == "SAVED":
         try:
             stored = store_queued_trade(
@@ -1760,8 +1690,11 @@ def process_queued_transaction(queue_entry):
 def process_wallet_queue(
     wallet_address,
     limit=20,
-    max_attempts=3
+    max_attempts=3,
+    cooldown_seconds=0
 ):
+    if cooldown_seconds < 0:
+        raise ValueError("Invalid cooldown")
     if max_attempts <= 0:
         raise ValueError("Invalid retry limit")
 
@@ -1779,11 +1712,14 @@ def process_wallet_queue(
             WHERE wallet_address = ?
               AND status = 'PENDING'
               AND attempts < ?
-            ORDER BY slot ASC, signature ASC
+              AND (attempts = 0 OR last_attempt_at IS NULL
+                   OR unixepoch('now') - last_attempt_at >= ?)
+            ORDER BY attempts ASC, slot ASC, signature ASC
             LIMIT ?
         """, (
             wallet_address,
             max_attempts,
+            cooldown_seconds,
             limit
         )).fetchall()
 
@@ -1814,7 +1750,7 @@ def process_wallet_queue(
         "retry_exhausted": exhausted
     }
 def is_administrative_instruction(instruction):
-    import base58
+    import solana_codec as base58
 
     program = instruction.get("programId")
 
@@ -1856,7 +1792,7 @@ def is_administrative_instruction(instruction):
 
     return False
 def is_administrative_transaction(transaction, wallet_address):
-    import base58
+    import solana_codec as base58
 
     if not isinstance(transaction, dict):
         return False
@@ -2057,8 +1993,8 @@ def validate_administrative_sol_balances(transaction):
     except (KeyError, TypeError, ValueError, IndexError):
         return False
 def main():
-    initialize_whale()
-    print("[WHALE] Waiting for verified wallet data.")
+    import whale_monitor
+    whale_monitor.main()
 
 
 if __name__ == "__main__":

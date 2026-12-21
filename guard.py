@@ -1,26 +1,34 @@
 import sqlite3
-import requests
 import time
 import os
 from pathlib import Path
-from dotenv import load_dotenv
-
-load_dotenv(Path(__file__).with_name(".env"))
+from contextlib import closing
+from decision import GUARD_CHECKS, evaluate_guard
+from stages import STAGES
 
 DB_NAME = Path(__file__).with_name("core.sqlite")
 
-API_KEY = os.getenv("HELIUS_API_KEY")
-
-if not API_KEY:
-    raise RuntimeError("Missing Helius API key")
-
-RPC_URL = f"https://mainnet.helius-rpc.com/?api-key={API_KEY}"
-
 def rpc_request(payload):
+    allowed_read_methods = {
+        "getSlot", "getAccountInfo", "getMultipleAccounts", "getBalance",
+        "getTokenSupply", "getTokenLargestAccounts", "getTokenAccountsByOwner",
+        "getSignaturesForAddress", "getTransaction", "getBlock", "getBlockTime",
+    }
+    if not isinstance(payload, dict) or payload.get("method") not in allowed_read_methods:
+        raise ValueError("Only approved read-only RPC methods are supported")
+    # Load credentials only when contacting mainnet; imports and offline tests need none.
+    import requests
+    from dotenv import load_dotenv
+
+    load_dotenv(Path(__file__).with_name(".env"))
+    api_key = os.getenv("HELIUS_API_KEY")
+    if not api_key:
+        raise RuntimeError("Missing Helius API key")
+    rpc_url = f"https://mainnet.helius-rpc.com/?api-key={api_key}"
     for attempt in range(5):
         try:
             response = requests.post(
-                RPC_URL, json=payload, timeout=15
+                rpc_url, json=payload, timeout=15
             )
 
             if response.status_code in (429, 500, 502, 503, 504):
@@ -67,6 +75,14 @@ def check_authorities(address):
         info = parsed["info"]
         risks = []
 
+        if account.get("owner") not in (
+            "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+        ):
+            return ["Unsupported mint program"]
+        if info.get("extensions"):
+            risks.append("Mint extensions require additional verification")
+
         if info["mintAuthority"] is not None:
             risks.append("Mint authority active")
 
@@ -95,8 +111,11 @@ def check_holders(address):
         if supply <= 0 or not holders:
             return ["Ownership verification failed"]
 
-        largest = int(holders[0]["amount"])
-        top10 = sum(int(h["amount"]) for h in holders[:10])
+        amounts = sorted((int(h["amount"]) for h in holders), reverse=True)
+        if any(a < 0 for a in amounts) or sum(amounts) > supply:
+            return ["Ownership verification failed"]
+        largest = amounts[0]
+        top10 = sum(amounts[:10])
 
         largest_pct = largest / supply * 100
         top10_pct = top10 / supply * 100
@@ -109,7 +128,7 @@ def check_holders(address):
         if largest_pct > 15:
             risks.append("Large account concentration")
 
-        if top10_pct > 50:
+        if top10_pct >= 25:
             risks.append("High top 10 concentration")
 
         return risks
@@ -165,7 +184,7 @@ def check_pool(pool_address, dex_id, token_address):
         if len(raw_data) < 139:
             return ["Incomplete pool account data"]
 
-        import base58
+        import solana_codec as base58
 
         base_mint = base58.b58encode(raw_data[43:75]).decode()
         quote_mint = base58.b58encode(raw_data[75:107]).decode()
@@ -266,29 +285,53 @@ def check_pool(pool_address, dex_id, token_address):
 def main():
     print("[GUARD] Running security checks...")
 
-    with sqlite3.connect(DB_NAME) as conn:
+    with closing(sqlite3.connect(DB_NAME)) as conn, conn:
+        conn.execute("""
+            UPDATE core_candidates SET state='SKIPPED',reason='Snapshot expired',updated_at=CURRENT_TIMESTAMP
+            WHERE state='NEW' AND snapshot_id IN
+              (SELECT id FROM token_snapshots WHERE scanned_at<datetime('now','-5 minutes'))
+        """)
         tokens = conn.execute("""
-                    SELECT address, symbol, pair_address, dex_id
-            FROM token_snapshots
-            WHERE id IN (
-                SELECT MAX(id)
-                FROM token_snapshots
-                WHERE scanned_at >= datetime('now', '-5 minutes')
-                GROUP BY address
-            )
-            ORDER BY id DESC
-            LIMIT 120
+            SELECT t.address,t.symbol,t.pair_address,t.dex_id,t.pair_created_at,t.liquidity,t.id
+            FROM core_candidates c JOIN token_snapshots t ON t.id=c.snapshot_id
+            WHERE c.state='NEW'
+            ORDER BY t.id DESC LIMIT 120
         """).fetchall()
 
-    for address, symbol, pool_address, dex_id in tokens:
+    for address, symbol, pool_address, dex_id, created, liquidity, snapshot_id in tokens:
         print("-" * 45)
         print("Token:", symbol)
 
-        risks = check_authorities(address)
-        risks.extend(check_holders(address))
-        risks.extend(check_pool(pool_address, dex_id, address))
+        authorities = check_authorities(address)
+        holders = check_holders(address)
+        pool = check_pool(pool_address, dex_id, address)
 
-        with sqlite3.connect(DB_NAME) as conn:
+        # The earlier owner/program/LP-supply checks are useful diagnostics,
+        # but they cannot prove the 30-day lock or the remaining blueprint checks.
+        checks = {key: None for key in GUARD_CHECKS}
+        if not authorities:
+            checks["mint_revoked"] = checks["freeze_revoked"] = True
+        else:
+            if "Mint authority active" in authorities:
+                checks["mint_revoked"] = False
+            if "Freeze authority active" in authorities:
+                checks["freeze_revoked"] = False
+        if "Ownership verification failed" not in holders:
+            checks["top10_lt_25pct"] = "High top 10 concentration" not in holders
+        if type(created) is int and 0 < created <= time.time()*1000:
+            checks["pool_gt_90s"] = (time.time()*1000-created)>90000
+        # Stage 1 research baseline. Later stages must use an authorized stage.
+        if type(liquidity) in (int,float):
+            checks["stage_liquidity"] = liquidity >= float(STAGES[1].minimum_liquidity)
+        verdict = evaluate_guard(checks)
+        risks = authorities + holders + pool
+        risks.extend("Failed: "+key for key in verdict["failed"])
+        risks.extend("Unknown: "+key for key in verdict["unknown"])
+
+        with closing(sqlite3.connect(DB_NAME)) as conn, conn:
+            current = conn.execute("SELECT state FROM core_candidates WHERE snapshot_id=?", (snapshot_id,)).fetchone()
+            if not current or current[0] != "NEW":
+                continue
             conn.execute("""
                 INSERT INTO guard_results (
                     address, symbol, pair_address,
@@ -298,9 +341,12 @@ def main():
                 address,
                 symbol,
                 pool_address,
-                int(not risks),
+                int(verdict["passed"] and not risks),
                 ", ".join(risks)
                         ))
+            conn.execute("""
+                UPDATE core_candidates SET state=?,reason=?,updated_at=CURRENT_TIMESTAMP WHERE snapshot_id=?
+            """,("KILLED" if risks else "REVIEW",", ".join(risks) if risks else "Guard evidence passed",snapshot_id))
 
         if risks:
             print("[GUARD] REJECTED:", ", ".join(risks))
