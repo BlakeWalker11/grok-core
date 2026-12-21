@@ -152,6 +152,48 @@ def check_pool(pool_address, dex_id):
 
         print("[GUARD] Pool account type verified")
 
+        if len(raw_data) < 139:
+            return ["Incomplete pool account data"]
+
+        lp_mint_bytes = raw_data[107:139]
+
+        import base58
+
+        lp_mint = base58.b58encode(lp_mint_bytes).decode("ascii")
+
+        print("[GUARD] LP mint address:", lp_mint)
+
+        supply_response = rpc_request({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getTokenSupply",
+            "params": [lp_mint]
+        })
+
+        supply_data = supply_response.json()["result"]["value"]
+        lp_supply = int(supply_data["amount"])
+
+        print("[GUARD] LP token supply:", lp_supply)
+
+        if len(raw_data) < 211:
+            return ["Incomplete pool supply data"]
+
+        pool_lp_supply = int.from_bytes(
+            raw_data[203:211], "little"
+        )
+
+        print("[GUARD] Internal LP supply:", pool_lp_supply)
+
+        if pool_lp_supply <= 0:
+            return ["Invalid internal LP supply"]
+
+        if lp_supply > pool_lp_supply:
+            return ["LP supply mismatch"]
+
+        burned_pct = (1 - lp_supply / pool_lp_supply) * 100
+
+        print(f"[GUARD] LP burned: {burned_pct:.2f}%")
+
         return ["Liquidity lock not yet verified"]
 
     except Exception:
