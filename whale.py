@@ -1,11 +1,12 @@
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from guard import rpc_request
 DB_NAME = Path(__file__).with_name("core.sqlite")
 
 
 def initialize_whale():
-    with sqlite3.connect(DB_NAME) as conn:
+    with closing(sqlite3.connect(DB_NAME)) as conn, conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS whale_wallets (
                 address TEXT PRIMARY KEY,
@@ -237,6 +238,47 @@ def detect_pumpswap_candidates(transaction, wallet_address):
             verified.add(accounts[3])
 
     return sorted(verified)
+def save_whale_buy(wallet_address, token_address, signature, bought_at):
+    with closing(sqlite3.connect(DB_NAME)) as conn, conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO whale_buys
+            (wallet_address, token_address, signature, bought_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(wallet_address, token_address, signature)
+            DO NOTHING
+            """,
+            (wallet_address, token_address, signature, bought_at)
+        )
+        return cursor.rowcount == 1
+def process_whale_transaction(transaction, wallet_address, signature):
+    from datetime import datetime, timezone
+
+    block_time = transaction.get("blockTime")
+
+    if block_time is None:
+        return 0
+
+    bought_at = datetime.fromtimestamp(
+        block_time, tz=timezone.utc
+    ).isoformat()
+
+    candidates = detect_pumpswap_candidates(
+        transaction, wallet_address
+    )
+
+    saved = 0
+
+    for token_address in candidates:
+        if save_whale_buy(
+            wallet_address,
+            token_address,
+            signature,
+            bought_at
+        ):
+            saved += 1
+
+    return saved
 def main():
     initialize_whale()
     print("[WHALE] Waiting for verified wallet data.")
