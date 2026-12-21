@@ -241,7 +241,6 @@ def check_pool(pool_address, dex_id, token_address):
             raw_data[203:211], "little"
         )
 
-        burned_pct = (1 - lp_supply / pool_lp_supply) * 100
 
         if pool_lp_supply <= 0:
             return ["Invalid internal LP supply"]
@@ -269,11 +268,12 @@ def main():
 
     with sqlite3.connect(DB_NAME) as conn:
         tokens = conn.execute("""
-        SELECT address, symbol, pair_address, dex_id
+                    SELECT address, symbol, pair_address, dex_id
             FROM token_snapshots
             WHERE id IN (
                 SELECT MAX(id)
                 FROM token_snapshots
+                WHERE scanned_at >= datetime('now', '-5 minutes')
                 GROUP BY address
             )
             ORDER BY id DESC
