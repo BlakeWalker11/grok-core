@@ -1699,7 +1699,7 @@ def process_queued_transaction(queue_entry):
             wallet,
             signature,
             "PENDING",
-            str(exc)
+            f"RPC request failed: {type(exc).__name__}"
         )
         return "RETRY"
 
@@ -1728,16 +1728,26 @@ def process_queued_transaction(queue_entry):
         transaction,
         wallet
     )
-
     if status == "SAVED":
-        if store_queued_trade(
-            transaction,
-            queue_entry,
-            trade
-        ):
+        try:
+            stored = store_queued_trade(
+                transaction,
+                queue_entry,
+                trade
+            )
+        except sqlite3.Error:
+            stored = False
+
+        if stored:
             return "SAVED"
 
-        return "NOT_SAVED"
+        update_transaction_status(
+            wallet,
+            signature,
+            "PENDING",
+            "Validated trade could not be stored"
+        )
+        return "RETRY"
 
     if update_transaction_status(
         wallet,
